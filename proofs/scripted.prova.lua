@@ -1,0 +1,289 @@
+-- Self-test for prova-ec2, scripted tier: `shell.run` is replaced by a fake AWS CLI (and ssh, scp,
+-- ssh-keygen, curl) that records every call and answers as AWS would. These prove the commands the
+-- package sends, in order, and what it does with each answer. They run everywhere and cost nothing.
+-- docs/design/contract.md, "What is proven where".
+
+local ec2 = require("ec2")
+local C = "docs/design/contract.md#"
+
+local TARGET = { account_name = "test (dev)", region = "us-east-2" }
+
+local function result(code, stdout, stderr)
+	return {
+		code = code,
+		stdout = stdout or "",
+		stderr = stderr or "",
+		ok = function(self) return self.code == 0 end,
+	}
+end
+
+local DEFAULTS = {
+	{ "sts get-caller-identity", "111122223333" },
+	{ "account get-account-information", "test (dev)" },
+	{ "describe-vpcs", "vpc-1" },
+	{ "create-security-group", "sg-1" },
+	{ "ssm get-parameter", "ami-1" },
+	{ "run-instances", "i-1" },
+	{ "--instance-ids i-1 --query Reservations[0].Instances[0].[", "3.3.3.3\t10.0.0.1\tus-east-2a" },
+	{ "checkip", "1.2.3.4" },
+}
+
+-- Replace shell.run for the rest of the proof. `answers` maps a substring of the joined argv to a
+-- result (checked before the defaults). Returns the record of calls: { line, opts }.
+local function scripted(t, answers)
+	local calls = {}
+	local real = shell.run
+	shell.run = function(argv, opts)
+		local line = table.concat(argv, " ")
+		calls[#calls + 1] = { line = line, opts = opts or {} }
+		for pattern, answer in pairs(answers or {}) do
+			if line:find(pattern, 1, true) then return answer end
+		end
+		for _, d in ipairs(DEFAULTS) do
+			if line:find(d[1], 1, true) then return result(0, d[2]) end
+		end
+		return result(0)
+	end
+	t:defer(function() shell.run = real end)
+	return calls
+end
+
+-- A stand-in for a fixture context: it records what the package defers, so the proof can run the
+-- teardown itself and see exactly what it does.
+local function recording_ctx()
+	local deferred, dirs = {}, {}
+	local ctx = {
+		defer = function(_, fn) deferred[#deferred + 1] = fn end,
+		tempdir = function(_, name)
+			dirs[name or ""] = dirs[name or ""] or fs.tempdir()
+			return dirs[name or ""]
+		end,
+	}
+	return ctx, function()
+		for i = #deferred, 1, -1 do deferred[i]() end
+	end
+end
+
+local function lines(calls, pattern)
+	local found = {}
+	for _, c in ipairs(calls) do
+		if c.line:find(pattern, 1, true) then found[#found + 1] = c end
+	end
+	return found
+end
+
+local function launch(t, request, answers)
+	local calls = scripted(t, answers)
+	local ctx, teardown = recording_ctx()
+	local req = { target = TARGET }
+	for k, v in pairs(request or {}) do req[k] = v end
+	local inst = ec2.instance(ctx, req)
+	return inst, calls, teardown
+end
+
+prova.test("the namespace carries the functions, the capability and the topology", { covers = C .. "namespace" }, function(t)
+	for _, name in ipairs({ "instance", "preflight", "sweep", "expired", "state" }) do
+		t:expect(type(ec2[name]), name):equals("function")
+	end
+	t:expect(type(ec2.capabilities.aws_session)):equals("function")
+	t:expect(type(ec2.topologies.instance)):equals("function")
+end)
+
+prova.test("nothing runs without a target", { covers = C .. "target-required" }, function(t)
+	local calls = scripted(t)
+	local ctx = recording_ctx()
+	for _, call in ipairs({
+		function() return ec2.instance(ctx, {}) end,
+		function() return ec2.preflight(nil) end,
+		function() return ec2.sweep({ region = "us-east-2" }) end,
+		function() return ec2.state("i-1", { account = "1" }) end,
+	}) do
+		local ok, err = pcall(call)
+		t:expect(ok):is_false()
+		t:expect(tostring(err)):contains("target")
+	end
+	t:expect(#calls, "commands run"):equals(0)
+end)
+
+prova.test("another account is refused before anything is changed", { covers = C .. "account-guard" }, function(t)
+	local calls = scripted(t)
+	local ctx = recording_ctx()
+	local ok, err = pcall(ec2.instance, ctx, { target = { account_name = "someone else", region = "us-east-2" } })
+	t:expect(ok):is_false()
+	t:expect(tostring(err)):contains("wrong AWS account")
+	ok, err = pcall(ec2.preflight, { account = "999999999999", region = "us-east-2" })
+	t:expect(ok):is_false()
+	t:expect(tostring(err)):contains("wrong AWS account")
+	for _, verb in ipairs({ "import-key-pair", "create-security-group", "run-instances" }) do
+		t:expect(#lines(calls, verb), verb):equals(0)
+	end
+end)
+
+prova.test("every AWS command names the target's region, and a request cannot choose one", { covers = C .. "region-pinned" }, function(t)
+	local _, calls = launch(t)
+	for _, c in ipairs(calls) do
+		if c.line:match("^aws ") then
+			t:expect(c.line, "an aws command"):contains("--region us-east-2")
+		end
+	end
+	for _, bad in ipairs({ { region = "eu-west-1" }, { account = "1" }, { bogus = true } }) do
+		local calls2 = scripted(t)
+		local req = { target = TARGET }
+		for k, v in pairs(bad) do req[k] = v end
+		local ok, err = pcall(ec2.instance, recording_ctx(), req)
+		t:expect(ok):is_false()
+		t:expect(tostring(err)):contains("not a request option")
+		t:expect(#calls2, "commands run"):equals(0)
+	end
+end)
+
+prova.test("only allowed instance types launch", { covers = C .. "types-allowed" }, function(t)
+	local calls = scripted(t)
+	local ok, err = pcall(ec2.instance, recording_ctx(), { target = TARGET, type = "m5.24xlarge" })
+	t:expect(ok):is_false()
+	t:expect(tostring(err)):contains("m5.24xlarge")
+	t:expect(#calls, "commands run"):equals(0)
+	local _, launched = launch(t, { type = "t3.small" })
+	t:expect(#lines(launched, "--instance-type t3.small")):equals(1)
+	local wide = { account_name = TARGET.account_name, region = TARGET.region, instance_types = { "g5.*" } }
+	local _, gpu = launch(t, { target = wide, type = "g5.xlarge" })
+	t:expect(#lines(gpu, "--instance-type g5.xlarge")):equals(1)
+end)
+
+prova.test("the launch requires IMDSv2, encrypts its volumes and terminates on shutdown", { covers = C .. "hardened-launch" }, function(t)
+	local _, calls = launch(t)
+	local run = lines(calls, "run-instances")[1].line
+	t:expect(run):contains("HttpTokens=required")
+	t:expect(run):contains("Encrypted=true")
+	t:expect(run):contains("--instance-initiated-shutdown-behavior terminate")
+end)
+
+prova.test("an instance ends itself after its max life", { covers = C .. "max-life" }, function(t)
+	local before = os.time()
+	local _, calls = launch(t)
+	local run = lines(calls, "run-instances")[1].line
+	t:expect(run):contains("shutdown")
+	t:expect(run):contains("+240")
+	local expires = tonumber(run:match("Key=ProvaExpires,Value=(%d+)"))
+	t:expect(expires, "ProvaExpires"):gte(before + 4 * 3600)
+	t:expect(expires, "ProvaExpires"):lte(os.time() + 4 * 3600)
+	local _, short = launch(t, { max_life = "90m" })
+	t:expect(lines(short, "run-instances")[1].line):contains("+90")
+end)
+
+prova.test("each instance gets its own key pair and security group, tagged", { covers = C .. "self-contained" }, function(t)
+	local _, calls = launch(t)
+	t:expect(#lines(calls, "ssh-keygen -q -t ed25519")):equals(1)
+	t:expect(#lines(calls, "import-key-pair")):equals(1)
+	t:expect(#lines(calls, "create-security-group")):equals(1)
+	t:expect(lines(calls, "authorize-security-group-ingress")[1].line):contains("--cidr 1.2.3.4/32")
+	for _, verb in ipairs({ "import-key-pair", "create-security-group", "run-instances" }) do
+		local line = lines(calls, verb)[1].line
+		for _, key in ipairs({ "Key=Prova,Value=ec2", "Key=ProvaRun,", "Key=Owner,", "Key=ProvaExpires," }) do
+			t:expect(line, verb):contains(key)
+		end
+	end
+end)
+
+prova.test("authorized keys go in through cloud-init, never into an agent", { covers = C .. "authorized-keys" }, function(t)
+	local _, calls = launch(t, { authorized_keys = { "ssh-ed25519 AAAAexample me@laptop" } })
+	t:expect(lines(calls, "run-instances")[1].line):contains("ssh-ed25519 AAAAexample me@laptop")
+	t:expect(#lines(calls, "ssh-add"), "ssh-add calls"):equals(0)
+end)
+
+prova.test("the handle is returned once ssh answers", { covers = C .. "ready-over-ssh" }, function(t)
+	local inst, calls = launch(t)
+	t:expect(#lines(calls, "ssh "), "ssh before return"):gte(1)
+	t:expect(inst.id):equals("i-1")
+	t:expect(inst.ip):equals("3.3.3.3")
+	t:expect(inst.private_ip):equals("10.0.0.1")
+	t:expect(inst.zone):equals("us-east-2a")
+	t:expect(inst.url):equals("ssh://ubuntu@3.3.3.3")
+	inst:run({ "echo", "it's" })
+	local last = calls[#calls].line
+	t:expect(last):contains("-i ")
+	t:expect(last):contains("'it'\\''s'")
+end)
+
+prova.test("every command has a time limit", { covers = C .. "bounded" }, function(t)
+	local inst, calls = launch(t)
+	for _, c in ipairs(calls) do
+		t:expect(c.opts.timeout, c.line):never():is_nil()
+	end
+	t:expect(lines(calls, "sts get-caller-identity")[1].opts.timeout):equals("120s")
+	t:expect(lines(calls, "wait instance-running")[1].opts.timeout):equals("600s")
+	inst:run({ "true" })
+	t:expect(calls[#calls].opts.timeout):equals("300s")
+	inst:run({ "true" }, { timeout = "5s" })
+	t:expect(calls[#calls].opts.timeout):equals("5s")
+end)
+
+prova.test("teardown terminates, then deletes the security group, then the key pair", { covers = C .. "teardown" }, function(t)
+	local _, calls, teardown = launch(t)
+	local from = #calls
+	teardown()
+	local order = {}
+	for i = from + 1, #calls do
+		for _, verb in ipairs({ "terminate-instances", "wait instance-terminated", "delete-security-group", "delete-key-pair" }) do
+			if calls[i].line:find(verb, 1, true) then order[#order + 1] = verb end
+		end
+	end
+	t:expect(table.concat(order, ",")):equals("terminate-instances,wait instance-terminated,delete-security-group,delete-key-pair")
+end)
+
+prova.test("a failed termination raises, and a failed delete only warns", { covers = C .. "teardown" }, function(t)
+	local inst, _, teardown = launch(t, nil, { ["terminate-instances"] = result(1, "", "boom") })
+	local ok, err = pcall(teardown)
+	t:expect(ok):is_false()
+	t:expect(tostring(err)):contains(inst.run_tag)
+
+	local saved = ec2.timeouts.release
+	ec2.timeouts.release = "1s"
+	t:defer(function() ec2.timeouts.release = saved end)
+	local _, calls, teardown2 = launch(t, nil, {
+		["delete-security-group"] = result(1, "", "DependencyViolation"),
+		["delete-key-pair"] = result(1, "", "nope"),
+	})
+	ok = pcall(teardown2)
+	t:expect(ok, "teardown with failed deletes"):is_true()
+	t:expect(#lines(calls, "delete-key-pair"), "key pair still attempted"):gte(1)
+end)
+
+prova.test("sweep removes only the caller's expired, tagged resources", { covers = C .. "sweep" }, function(t)
+	local past, future = tostring(os.time() - 60), tostring(os.time() + 3600)
+	local calls = scripted(t, {
+		["describe-instances --filters"] = result(0, "i-old\t" .. past .. "\ni-new\t" .. future .. "\n"),
+		["describe-security-groups --filters"] = result(0, "sg-old\t" .. past .. "\nsg-new\t" .. future .. "\n"),
+		["describe-key-pairs --filters"] = result(0, "key-old\t" .. past .. "\nkey-new\t" .. future .. "\n"),
+	})
+	local swept = ec2.sweep(TARGET)
+	local owner = os.getenv("USER")
+	for _, verb in ipairs({ "describe-instances --filters", "describe-security-groups --filters", "describe-key-pairs --filters" }) do
+		local line = lines(calls, verb)[1].line
+		t:expect(line, verb):contains("Name=tag:Prova,Values=ec2")
+		t:expect(line, verb):contains("Name=tag:Owner,Values=" .. owner)
+	end
+	t:expect(lines(calls, "terminate-instances")[1].line):contains("i-old")
+	t:expect(lines(calls, "terminate-instances")[1].line):never():contains("i-new")
+	t:expect(#lines(calls, "--group-id sg-old")):gte(1)
+	t:expect(#lines(calls, "--group-id sg-new")):equals(0)
+	t:expect(#lines(calls, "--key-name key-old")):equals(1)
+	t:expect(#lines(calls, "--key-name key-new")):equals(0)
+	t:expect(table.concat(swept.instances, ",")):equals("i-old")
+end)
+
+prova.test("expired lists the caller's expired, tagged resources and changes nothing", { covers = C .. "sweep" }, function(t)
+	local past, future = tostring(os.time() - 60), tostring(os.time() + 3600)
+	local calls = scripted(t, {
+		["describe-instances --filters"] = result(0, "i-old\t" .. past .. "\ni-new\t" .. future .. "\n"),
+		["describe-security-groups --filters"] = result(0, "sg-old\t" .. past .. "\n"),
+		["describe-key-pairs --filters"] = result(0, ""),
+	})
+	local found = ec2.expired(TARGET)
+	t:expect(table.concat(found.instances, ",")):equals("i-old")
+	t:expect(table.concat(found.security_groups, ",")):equals("sg-old")
+	t:expect(#found.key_pairs):equals(0)
+	for _, verb in ipairs({ "terminate-instances", "delete-security-group", "delete-key-pair" }) do
+		t:expect(#lines(calls, verb), verb):equals(0)
+	end
+end)

@@ -1,0 +1,33 @@
+# One manifest, two hats: this package exports the `ec2` namespace ([package]) and runs its own
+# proofs (a suite). Author it in init.lua; prove it in proofs/; ship both together.
+[package]
+name        = "ec2"
+entry       = "init.lua"
+description = "Disposable EC2 instances: launch, ready over ssh, terminate, and nothing left behind"
+license     = "MIT"
+
+# The public topology contract. A project registers `instance` in its [topologies] with a target
+# in `options`; the factory is this package's own detail. The gate skips anything that provisions
+# where the AWS CLI or ssh is missing.
+[[package.topologies]]
+name     = "instance"
+factory  = "topologies.instance"
+requires = ["aws", "ssh", "scp", "ssh-keygen", "curl"]
+
+[requires]
+prova = ">= 0.30.18"
+
+# Resolve THIS package from its own directory, so the self-test can `require("ec2")` exactly as a
+# consumer would. A consumer pins it by source instead — a released tag:
+#   ec2 = { git = "https://github.com/prova-rs/prova-ec2", tag = "v1" }
+[dependencies]
+ec2 = { path = "." }
+
+[run]
+proofs = ["proofs"]
+
+# The design docs are the spec: each normative sentence in docs/design/ carries a `<!-- claim: id -->`
+# anchor, and each proof names the claims it proves with `covers`.
+[[specs.source]]
+type = "directory"
+path = "docs/design"
