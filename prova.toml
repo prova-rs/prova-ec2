@@ -24,7 +24,7 @@ prova = ">= 0.30.18"
 ec2 = { path = "." }
 # The emulated tier's AWS stand-in. Pinned to prova-aws-emulator#1's head until it is released;
 # proofs/upstream.prova.lua says when to move the pin to the tag.
-aws_emulator = { git = "https://github.com/prova-rs/prova-aws-emulator", rev = "1ff2400f65ed27cdee28124170abaf50577d5376" }
+aws_emulator = { git = "https://github.com/prova-rs/prova-aws-emulator", rev = "9a650441a558baceda887056b9afce9d9af7b73d" }
 
 [run]
 proofs = ["proofs"]
