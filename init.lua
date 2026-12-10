@@ -139,16 +139,20 @@ local function expired(text, now)
 	return ids
 end
 
-local function mine(target)
-	local owner = os.getenv("USER") or local_cmd({ "id", "-un" })
-	return { "Name=tag:Prova,Values=ec2", "Name=tag:Owner,Values=" .. owner }
+-- The Owner tag: the user the process runs as.
+local function owner()
+	return local_cmd({ "whoami" })
+end
+
+local function mine()
+	return { "Name=tag:Prova,Values=ec2", "Name=tag:Owner,Values=" .. owner() }
 end
 
 --- List the caller's expired prova resources: instances, security groups and key pairs tagged
---- Prova=ec2 and Owner=$USER whose ProvaExpires has passed. Changes nothing.
+--- Prova=ec2 and Owner=<whoami> whose ProvaExpires has passed. Changes nothing.
 function M.expired(target)
 	M.preflight(target)
-	local filters, now = mine(target), os.time()
+	local filters, now = mine(), os.time()
 	return {
 		instances = expired(must(target, join({ "ec2", "describe-instances", "--filters" }, filters,
 			{ "Name=instance-state-name,Values=pending,running,stopping,stopped",
@@ -206,13 +210,12 @@ function M.instance(ctx, opts)
 	local life = minutes(opts.max_life or DEFAULT_MAX_LIFE)
 	M.preflight(target)
 
-	local owner = os.getenv("USER") or local_cmd({ "id", "-un" })
 	local user = opts.user or "ubuntu"
 	local runid = string.format("prova-%d-%06d", os.time(), math.random(0, 999999))
 	local expires = os.time() + life * 60
 	local tags = string.format(
 		"[{Key=Name,Value=%s},{Key=Prova,Value=ec2},{Key=ProvaRun,Value=%s},{Key=Owner,Value=%s},{Key=ProvaExpires,Value=%d}]",
-		runid, runid, owner, expires)
+		runid, runid, owner(), expires)
 
 	-- Teardown runs LIFO, so each piece is deferred as it is made: the instance is terminated
 	-- before its security group and key pair are deleted, which AWS requires.

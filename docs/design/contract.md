@@ -50,7 +50,7 @@ A request's instance type must match one of the target's `instance_types` patter
 Each instance gets its own key pair, made from a fresh ed25519 key, and its own security group
 that admits ssh only from the launching machine's address. Nothing shared is changed. The
 instance, its volumes, its security group and its key pair carry the tags `Prova=ec2`,
-`ProvaRun=<run id>`, `Owner=<user>` and `ProvaExpires=<epoch seconds>`.
+`ProvaRun=<run id>`, `Owner=<user>` (the user the process runs as, from `whoami`) and `ProvaExpires=<epoch seconds>`.
 
 <!-- claim: hardened-launch -->
 The instance requires IMDSv2 (`HttpTokens=required`), every EBS volume is encrypted, and it shuts

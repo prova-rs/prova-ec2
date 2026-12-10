@@ -64,7 +64,7 @@ function ec2.instance(ctx, request) end
 ---@return { account: string, account_name?: string, region: string, profile?: string }
 function ec2.preflight(target) end
 
---- List the caller's expired prova resources in target (tagged Prova=ec2, Owner=$USER, past
+--- List the caller's expired prova resources in target (tagged Prova=ec2, Owner=<whoami>, past
 --- ProvaExpires). Changes nothing.
 ---@param target ec2.Target
 ---@return { instances: string[], security_groups: string[], key_pairs: string[] }

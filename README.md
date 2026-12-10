@@ -47,7 +47,7 @@ topology and every request through it.
   and raises on a mismatch. Every other function runs it first.
 - `ec2.expired(target)` lists your own expired resources and changes nothing; `ec2.sweep(target)`
   removes them: instances, security groups and key pairs
-  tagged `Prova=ec2` and `Owner=$USER` whose `ProvaExpires` has passed.
+  tagged `Prova=ec2` and `Owner=<whoami>` whose `ProvaExpires` has passed.
 - `ec2.state(id, target)` is an instance's state name.
 - `ec2.capabilities.aws_session(target)` backs a capability: a live session in the target account.
 - `ec2.timeouts` holds the time limits (`aws`, `wait`, `ssh`, `release`); a consumer may change them.

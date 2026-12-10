@@ -26,6 +26,7 @@ local DEFAULTS = {
 	{ "run-instances", "i-1" },
 	{ "--instance-ids i-1 --query Reservations[0].Instances[0].[", "3.3.3.3\t10.0.0.1\tus-east-2a" },
 	{ "checkip", "1.2.3.4" },
+	{ "whoami", "tester" },
 }
 
 -- Replace shell.run for the rest of the proof. `answers` maps a substring of the joined argv to a
@@ -179,7 +180,7 @@ prova.test("each instance gets its own key pair and security group, tagged", { c
 	t:expect(lines(calls, "authorize-security-group-ingress")[1].line):contains("--cidr 1.2.3.4/32")
 	for _, verb in ipairs({ "import-key-pair", "create-security-group", "run-instances" }) do
 		local line = lines(calls, verb)[1].line
-		for _, key in ipairs({ "Key=Prova,Value=ec2", "Key=ProvaRun,", "Key=Owner,", "Key=ProvaExpires," }) do
+		for _, key in ipairs({ "Key=Prova,Value=ec2", "Key=ProvaRun,", "Key=Owner,Value=tester", "Key=ProvaExpires," }) do
 			t:expect(line, verb):contains(key)
 		end
 	end
@@ -257,11 +258,10 @@ prova.test("sweep removes only the caller's expired, tagged resources", { covers
 		["describe-key-pairs --filters"] = result(0, "key-old\t" .. past .. "\nkey-new\t" .. future .. "\n"),
 	})
 	local swept = ec2.sweep(TARGET)
-	local owner = os.getenv("USER")
-	for _, verb in ipairs({ "describe-instances --filters", "describe-security-groups --filters", "describe-key-pairs --filters" }) do
+		for _, verb in ipairs({ "describe-instances --filters", "describe-security-groups --filters", "describe-key-pairs --filters" }) do
 		local line = lines(calls, verb)[1].line
 		t:expect(line, verb):contains("Name=tag:Prova,Values=ec2")
-		t:expect(line, verb):contains("Name=tag:Owner,Values=" .. owner)
+		t:expect(line, verb):contains("Name=tag:Owner,Values=tester")
 	end
 	t:expect(lines(calls, "terminate-instances")[1].line):contains("i-old")
 	t:expect(lines(calls, "terminate-instances")[1].line):never():contains("i-new")
