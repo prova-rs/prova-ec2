@@ -87,10 +87,11 @@ instance's own key, which never goes into an ssh agent.
 <!-- claim: user-data -->
 A request may carry `user_data`, any cloud-init input whose first line names its type
 (`#cloud-config`, `#!`, `#include`, `#cloud-boothook`, `#part-handler`, `## template: jinja`). It
-boots beside the package's own `#cloud-config`, as a second part of a MIME multipart: neither
-replaces the other, and a caller's `#cloud-config` appends to the package's lists, so its `runcmd`
-never displaces the `max_life` shutdown. Without `user_data` the instance boots with the package's
-`#cloud-config` alone. A `user_data` of no known type, or user data over EC2's limit (16 KB once
+boots in a MIME multipart beside the package's own parts: the authorized keys as `#cloud-config`,
+and the `max_life` shutdown as a `#!/bin/sh` part of its own, which cloud-init runs and never
+merges, so nothing the caller sends (cloud-config of any kind, a template, an include, an archive,
+a patch) can drop it. A caller's `#cloud-config` appends to the package's lists. Without
+`user_data` the instance boots with the package's `#cloud-config` alone, its shutdown a `runcmd`. A `user_data` of no known type, or user data over EC2's limit (16 KB once
 base64-encoded), is refused before any command runs.
 
 <!-- claim: ready-over-ssh -->
@@ -117,10 +118,15 @@ torn down as far as it got.
 
 <!-- claim: sweep -->
 `expired(target)` lists the caller's instances, security groups and key pairs: those tagged
-`Prova=ec2` with the caller's `Owner` and `OwnerUserId`, whose `ProvaExpires` has passed. It changes
-nothing. `sweep(target)` terminates those instances, then deletes those security groups and key
-pairs, and returns what it removed. A failure warns and the sweep goes on to the rest. Neither
-touches anything without those tags or owned by someone else.
+`Prova=ec2` with the caller's `Owner` and `OwnerUserId`, whose `ProvaExpires` has passed. For a role
+session, whose `UserId` is `<role id>:<session name>`, `OwnerUserId` matches the role in any
+session, so a later session finds what an earlier one left; an IAM user's matches exactly.
+`expired(target, { all_owners = true })` lists every owner's, for a scheduled sweep under a role of
+its own. It changes nothing. `sweep(target)` terminates those instances, then deletes those security groups and key
+pairs, and returns what it removed; it takes the same `all_owners`. A failure warns and the sweep
+goes on to the rest. Neither touches anything without those tags, nor, without `all_owners`,
+anything owned by someone else. Resources tagged before `OwnerUserId` existed carry none, and only
+`all_owners` finds them.
 
 ## On a real account
 

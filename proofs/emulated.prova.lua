@@ -184,3 +184,41 @@ prova.test("sweep removes only the caller's expired, tagged resources", { requir
 		t:expect(e:aws({ "ec2", "describe-security-groups", "--group-ids", made[keep].sg, "--query", "SecurityGroups[0].GroupId", "--output", "text" }), keep):equals(made[keep].sg)
 	end
 end)
+
+-- Two sessions of one role: a sweep in the second finds what the first left, and all_owners finds
+-- every owner's. The emulator enforces IAM for an assumed role, so the role is given ec2 and sts.
+prova.test("a role's later session sweeps what an earlier session left, and all_owners sweeps everyone's", { requires = NEEDS, timeout = "600s", covers = C .. "sweep" }, function(t)
+	local e = t:use(emu)
+	local role = aws_json(e, { "iam", "create-role", "--role-name", "prova-sweeper-" .. os.time(), "--assume-role-policy-document",
+		'{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}' }).Role
+	e:aws({ "iam", "put-role-policy", "--role-name", role.RoleName, "--policy-name", "sweep", "--policy-document",
+		'{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:*","sts:*","account:*"],"Resource":"*"}]}' })
+	local function session(name)
+		local c = aws_json(e, { "sts", "assume-role", "--role-arn", role.Arn, "--role-session-name", name }).Credentials
+		local env = {}
+		for k, v in pairs(e.env) do env[k] = v end
+		env.AWS_ACCESS_KEY_ID, env.AWS_SECRET_ACCESS_KEY, env.AWS_SESSION_TOKEN = c.AccessKeyId, c.SecretAccessKey, c.SessionToken
+		return env
+	end
+	local first, second = session("first-" .. os.time()), session("second-" .. os.time())
+	local first_id = (shell.run({ "aws", "sts", "get-caller-identity", "--query", "UserId", "--output", "text" },
+		{ env = first, timeout = "60s", check = true }).stdout:gsub("%s+$", ""))
+	local past = tostring(os.time() - 60)
+	local function key(name, owner_id)
+		shell.run({ "aws", "ec2", "create-key-pair", "--key-name", name, "--tag-specifications",
+			string.format("ResourceType=key-pair,Tags=[{Key=Prova,Value=ec2},{Key=Owner,Value=%s},{Key=OwnerUserId,Value=%s},{Key=ProvaExpires,Value=%s}]",
+				whoami(), owner_id, past) }, { env = first, timeout = "60s", check = true })
+	end
+	local left, other = "role-left-" .. os.time(), "other-owner-" .. os.time()
+	key(left, first_id)
+	key(other, "AIDASOMEONEELSE")
+
+	local mine = ec2.expired(target(e, { env = second })).key_pairs
+	t:expect(table.concat(mine, ","), "the second session's own expired key pairs"):contains(left)
+	t:expect(table.concat(mine, ","), "another owner's key pair"):never():contains(other)
+	local everyone = ec2.expired(target(e, { env = second }), { all_owners = true }).key_pairs
+	t:expect(table.concat(everyone, ","), "all_owners"):contains(left)
+	t:expect(table.concat(everyone, ","), "all_owners"):contains(other)
+	local swept = ec2.sweep(target(e, { env = second }), { all_owners = true })
+	t:expect(table.concat(swept.key_pairs, ","), "swept"):contains(other)
+end)

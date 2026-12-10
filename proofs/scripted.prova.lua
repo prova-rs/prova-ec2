@@ -271,7 +271,7 @@ prova.test("sweep removes only the caller's expired, tagged resources", { covers
 		local line = lines(calls, verb)[1].line
 		t:expect(line, verb):contains("Name=tag:Prova,Values=ec2")
 		t:expect(line, verb):contains("Name=tag:Owner,Values=tester")
-		t:expect(line, verb):contains("Name=tag:OwnerUserId,Values=AROATESTROLE:tester")
+		t:expect(line, verb):contains("Name=tag:OwnerUserId,Values=AROATESTROLE:*")
 	end
 	t:expect(lines(calls, "terminate-instances")[1].line):contains("i-old")
 	t:expect(lines(calls, "terminate-instances")[1].line):never():contains("i-new")
@@ -407,6 +407,7 @@ prova.test("no default VPC or a bad address lookup is refused before anything is
 	for _, case in ipairs({
 		{ answers = { ["describe-vpcs"] = result(0, "None\n") }, says = "no default VPC" },
 		{ answers = { ["checkip"] = result(0, "<html>captive portal</html>") }, says = "not an IPv4 address" },
+		{ answers = { ["checkip"] = result(0, "999.1.2.3") }, says = "not an IPv4 address" },
 	}) do
 		local calls = scripted(t, case.answers)
 		local ctx, teardown = recording_ctx()
@@ -433,26 +434,39 @@ prova.test("user_data boots beside the package's cloud-config, and is refused wh
 	t:expect(single):never():contains("multipart")
 
 	local mine = "#cloud-config\nruncmd:\n  - [sh, -c, 'echo hi > /var/tmp/x']\n"
-	local _, calls = launch(t, { user_data = mine, max_life = "90m" })
+	local _, calls = launch(t, { user_data = mine, max_life = "90m", authorized_keys = { "ssh-ed25519 AAAAk me" } })
 	local run = lines(calls, "run-instances")[1].line
 	t:expect(run):contains("Content-Type: multipart/mixed; boundary=")
 	t:expect(run):contains('Content-Disposition: attachment; filename="prova-ec2.cfg"')
-	t:expect(run):contains('[shutdown, -P, "+90"]')
+	t:expect(run):contains("ssh-ed25519 AAAAk me")
+	-- The shutdown is its own shell part, which cloud-init runs and never merges with cloud-config.
+	t:expect(run):contains('Content-Type: text/x-shellscript; charset="utf-8"')
+	t:expect(run):contains('filename="prova-ec2-max-life.sh"')
+	t:expect(run):contains("#!/bin/sh\nshutdown -P +90\n")
+	t:expect(run:find("[shutdown, -P", 1, true), "no runcmd shutdown to be merged away"):is_nil()
 	t:expect(run):contains("echo hi > /var/tmp/x")
 	t:expect(run):contains("Merge-Type: list(append)+dict(recurse_array)+str()")
 	local _, n = run:gsub('Content%-Type: text/cloud%-config; charset="utf%-8"', "")
 	t:expect(n, "cloud-config parts"):equals(2)
 
+	local _, nokeys = launch(t, { user_data = mine })
+	local bare = lines(nokeys, "run-instances")[1].line
+	t:expect(bare:find('filename="prova-ec2.cfg"', 1, true), "no keys, no package cloud-config part"):is_nil()
+	t:expect(bare):contains("shutdown -P +240")
+
+	-- Every way cloud-config can arrive leaves the shutdown part alone.
 	for first, ctype in pairs({
 		["#!/bin/sh\necho hi\n"] = "text/x-shellscript",
-		["#cloud-config-archive\n- type: text/cloud-config\n"] = "text/cloud-config-archive",
+		["#cloud-config-archive\n- type: text/cloud-config\n  content: 'runcmd: [x]'\n"] = "text/cloud-config-archive",
+		["#cloud-config-jsonp\n[{ \"op\": \"remove\", \"path\": \"/runcmd\" }]\n"] = "text/cloud-config-jsonp",
 		["#include\nhttps://example.com/x\n"] = "text/x-include-url",
+		["## template: jinja\n#cloud-config\nruncmd: [x]\n"] = "text/jinja2",
 	}) do
 		local _, c = launch(t, { user_data = first })
 		local line = lines(c, "run-instances")[1].line
 		t:expect(line, ctype):contains("Content-Type: " .. ctype .. ";")
-		t:expect(line, ctype):contains('[shutdown, -P, "+240"]')
-		t:expect(line:find("Merge-Type", 1, true), ctype .. " carries no merge type"):is_nil()
+		t:expect(line, ctype):contains("#!/bin/sh\nshutdown -P +240\n")
+		t:expect(line:find("[shutdown, -P", 1, true), ctype .. ": no runcmd shutdown"):is_nil()
 	end
 
 	local calls2 = scripted(t)
@@ -462,4 +476,20 @@ prova.test("user_data boots beside the package's cloud-config, and is refused wh
 		t:expect(tostring(err), bad:sub(1, 20)):contains("user")
 	end
 	t:expect(#calls2, "commands run"):equals(0)
+end)
+
+prova.test("an IAM user's sweep matches its UserId exactly, and all_owners sweeps every owner", { covers = C .. "sweep" }, function(t)
+	local calls = scripted(t, { ["sts get-caller-identity"] = result(0, "111122223333\tAIDAUSERID\n") })
+	ec2.expired(TARGET)
+	t:expect(lines(calls, "describe-key-pairs --filters")[1].line):contains("Name=tag:OwnerUserId,Values=AIDAUSERID ")
+	local all = scripted(t)
+	ec2.sweep(TARGET, { all_owners = true })
+	for _, verb in ipairs({ "describe-instances --filters", "describe-security-groups --filters", "describe-key-pairs --filters" }) do
+		local line = lines(all, verb)[1].line
+		t:expect(line, verb):contains("Name=tag:Prova,Values=ec2")
+		t:expect(line:find("Name=tag:Owner", 1, true), verb .. " filters no owner"):is_nil()
+	end
+	local ok, err = pcall(ec2.sweep, TARGET, { everyone = true })
+	t:expect(ok):is_false()
+	t:expect(tostring(err)):contains("not a sweep option")
 end)

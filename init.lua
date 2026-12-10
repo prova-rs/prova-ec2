@@ -169,16 +169,33 @@ local function owner()
 	return local_cmd({ "whoami" })
 end
 
-local function mine(user_id)
-	return { "Name=tag:Prova,Values=ec2", "Name=tag:Owner,Values=" .. owner(), "Name=tag:OwnerUserId,Values=" .. user_id }
+-- A role session's UserId is "<role id>:<session name>", and many tools name a new session each run,
+-- so a role's resources match on the role id. An IAM user's UserId has no session part.
+local function mine(user_id, all_owners)
+	if all_owners then return { "Name=tag:Prova,Values=ec2" } end
+	local principal = user_id:match("^([^:]+):")
+	local owner_id = principal and (principal .. ":*") or user_id
+	return { "Name=tag:Prova,Values=ec2", "Name=tag:Owner,Values=" .. owner(), "Name=tag:OwnerUserId,Values=" .. owner_id }
 end
 
---- List the caller's expired prova resources: instances, security groups and key pairs tagged
---- Prova=ec2, Owner=<whoami> and OwnerUserId=<sts UserId> whose ProvaExpires has passed. Changes
---- nothing.
-function M.expired(target)
+local SWEEP_KEYS = { all_owners = true }
+
+local function sweep_opts(opts)
+	opts = opts or {}
+	if type(opts) ~= "table" then error("ec2: sweep and expired take an options table, like { all_owners = true }", 0) end
+	for k in pairs(opts) do
+		if not SWEEP_KEYS[k] then error("ec2: " .. tostring(k) .. " is not a sweep option", 0) end
+	end
+	return opts
+end
+
+--- List expired prova resources: instances, security groups and key pairs tagged Prova=ec2 whose
+--- ProvaExpires has passed, and, unless opts.all_owners, the caller's own: Owner=<whoami> and an
+--- OwnerUserId of the same user, or of the same role in any session. Changes nothing.
+function M.expired(target, opts)
+	opts = sweep_opts(opts)
 	local confirmed = M.preflight(target)
-	local filters, now = mine(confirmed.user_id), os.time()
+	local filters, now = mine(confirmed.user_id, opts.all_owners), os.time()
 	return {
 		instances = expired(must(target, join({ "ec2", "describe-instances", "--filters" }, filters,
 			{ "Name=instance-state-name,Values=pending,running,stopping,stopped",
@@ -192,9 +209,10 @@ function M.expired(target)
 end
 
 --- Remove what `expired` lists: terminate the instances, then delete the security groups and key
---- pairs. A failure warns and the sweep goes on. Returns what it removed.
-function M.sweep(target)
-	local found = M.expired(target)
+--- pairs. A failure warns and the sweep goes on. Returns what it removed. opts.all_owners sweeps
+--- every owner's expired resources, for a scheduled sweep under its own role.
+function M.sweep(target, opts)
+	local found = M.expired(target, opts)
 	local swept = { instances = {}, security_groups = {}, key_pairs = {} }
 	if #found.instances > 0 then
 		local stop = call(target, join({ "ec2", "terminate-instances", "--instance-ids" }, found.instances))
@@ -230,10 +248,11 @@ local function part_type(text)
 	return nil
 end
 
---- The user data an instance boots with: the package's own #cloud-config (the authorized keys, and
---- the shutdown after `life` minutes), and the caller's `extra` as a second MIME part when given.
---- A caller's #cloud-config part appends to the package's lists, so its runcmd never replaces the
---- shutdown. Raises when `extra` is no cloud-init type or the whole exceeds EC2's limit.
+--- The user data an instance boots with. Without `extra`, the package's own #cloud-config: the
+--- authorized keys, and a runcmd shutdown after `life` minutes. With it, a MIME multipart: the keys
+--- as #cloud-config, the shutdown as its own #!/bin/sh part, which cloud-init never merges, so no
+--- part of the caller's can drop it, and `extra`. Raises when `extra` is no cloud-init type or the
+--- whole exceeds EC2's limit.
 ---@param authorized_keys? string[]
 ---@param life integer
 ---@param extra? string
@@ -259,8 +278,12 @@ function M.user_data(authorized_keys, life, extra)
 			error("ec2.instance: user_data must start with a cloud-init type line (#cloud-config, #!, #include, "
 				.. "#cloud-boothook, #part-handler, ## template: jinja); got " .. string.format("%q", extra:sub(1, 40)), 0)
 		end
+		local keys = { "#cloud-config" }
+		for i = 2, #cloud - 2 do keys[#keys + 1] = cloud[i] end
+		local keys_part = table.concat(keys, "\n") .. "\n"
+		local shutdown = string.format("#!/bin/sh\nshutdown -P +%d\n", life)
 		local boundary = "==prova-ec2-" .. string.format("%08x", math.random(0, 0x7fffffff)) .. "=="
-		while own:find(boundary, 1, true) or extra:find(boundary, 1, true) do
+		while keys_part:find(boundary, 1, true) or extra:find(boundary, 1, true) do
 			boundary = "==prova-ec2-" .. string.format("%08x", math.random(0, 0x7fffffff)) .. "=="
 		end
 		local function part(content_type, name, body, merge)
@@ -278,7 +301,8 @@ function M.user_data(authorized_keys, life, extra)
 			'Content-Type: multipart/mixed; boundary="' .. boundary .. '"',
 			"MIME-Version: 1.0",
 			"",
-			part("text/cloud-config", "prova-ec2.cfg", own, false)
+			(#keys > 1 and part("text/cloud-config", "prova-ec2.cfg", keys_part, false) or "")
+				.. part("text/x-shellscript", "prova-ec2-max-life.sh", shutdown, false)
 				.. part(ctype, "user-data", extra, ctype == "text/cloud-config")
 				.. "--" .. boundary .. "--",
 		}, "\n") .. "\n"
@@ -365,7 +389,8 @@ function M.instance(ctx, opts)
 	local me = opts.ssh_cidr
 	if not me then
 		local seen = local_cmd({ "curl", "-fsS", "https://checkip.amazonaws.com" })
-		if not seen:match("^%d+%.%d+%.%d+%.%d+$") then
+		local o1, o2, o3, o4 = seen:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+		if not (o1 and tonumber(o1) <= 255 and tonumber(o2) <= 255 and tonumber(o3) <= 255 and tonumber(o4) <= 255) then
 			error("ec2.instance: checkip.amazonaws.com answered " .. string.format("%q", seen) .. ", not an IPv4 address", 0)
 		end
 		me = seen .. "/32"

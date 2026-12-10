@@ -47,15 +47,18 @@ topology and every request through it.
   handle is `{ id, ip, private_ip, zone, url, run_tag, expires, run(argv, { timeout? }),
   copy(src, dst, { timeout? }) }`.
 - `user_data` is any cloud-init input (`#cloud-config`, a `#!` script, `#include`, ...). It boots as a
-  second MIME part beside the package's own `#cloud-config`. A `#cloud-config` of yours appends to
-  the package's lists, so your `runcmd` runs and the `max_life` shutdown stays. The whole must fit
-  EC2's 16 KB limit.
+  MIME part beside the package's own: the authorized keys as `#cloud-config`, and the `max_life`
+  shutdown as a `#!/bin/sh` part of its own, which cloud-init never merges, so nothing you send can
+  drop it. A `#cloud-config` of yours appends to the package's lists. The whole must fit EC2's 16 KB
+  limit.
 - `ec2.preflight(target)` confirms the session's account (by `account` id, `account_name`, or both)
   and raises on a mismatch. Every other function runs it first.
-- `ec2.expired(target)` lists your own expired resources and changes nothing; `ec2.sweep(target)`
-  removes them, warning and carrying on past any it can't: instances, security groups and key pairs
-  tagged `Prova=ec2`, `Owner=<whoami>` and `OwnerUserId=<your sts UserId>` whose `ProvaExpires` has
-  passed.
+- `ec2.expired(target, { all_owners? })` lists your own expired resources and changes nothing;
+  `ec2.sweep(target, { all_owners? })` removes them, warning and carrying on past any it can't:
+  instances, security groups and key pairs tagged `Prova=ec2`, `Owner=<whoami>` and an
+  `OwnerUserId` of yours whose `ProvaExpires` has passed. A role matches in any session, so a new
+  session name each run (aws-vault, OIDC) still finds earlier launches. `all_owners = true` covers
+  every owner, for a scheduled sweep under its own role.
 - `ec2.state(id, target)` is an instance's state name.
 - `ec2.capabilities.aws_session(target)` backs a capability: a live session in the target account.
 - `ec2.timeouts` holds the time limits (`aws`, `wait`, `ssh`, `release`); a consumer may change them.

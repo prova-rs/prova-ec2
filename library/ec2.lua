@@ -78,16 +78,22 @@ function ec2.preflight(target) end
 ---@return string
 function ec2.user_data(authorized_keys, life, extra) end
 
---- List the caller's expired prova resources in target (tagged Prova=ec2, Owner=<whoami>, past
---- ProvaExpires). Changes nothing.
----@param target ec2.Target
----@return { instances: string[], security_groups: string[], key_pairs: string[] }
-function ec2.expired(target) end
+---@class ec2.SweepOpts
+---@field all_owners? boolean   every owner's expired resources, not only the caller's
 
---- Remove what `expired` lists; returns what it removed.
+--- List expired prova resources in target: tagged Prova=ec2 and past ProvaExpires, and unless
+--- all_owners, the caller's own (Owner=<whoami>, OwnerUserId of the same user, or the same role in
+--- any session). Changes nothing.
 ---@param target ec2.Target
+---@param opts? ec2.SweepOpts
 ---@return { instances: string[], security_groups: string[], key_pairs: string[] }
-function ec2.sweep(target) end
+function ec2.expired(target, opts) end
+
+--- Remove what `expired` lists, warning and going on past failures; returns what it removed.
+---@param target ec2.Target
+---@param opts? ec2.SweepOpts
+---@return { instances: string[], security_groups: string[], key_pairs: string[] }
+function ec2.sweep(target, opts) end
 
 --- An instance's state name, or nil once the API no longer lists it.
 ---@param id string
