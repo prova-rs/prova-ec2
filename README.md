@@ -40,16 +40,22 @@ topology and every request through it.
 ## API
 
 - `ec2.instance(ctx, request)` launches one instance and returns once ssh answers. The request is
-  `{ target, type?, image?, disk?, user?, authorized_keys?, max_life?, ready?, ssh_cidr? }`; anything
+  `{ target, type?, image?, disk?, user?, authorized_keys?, max_life?, ready?, ssh_cidr?, user_data? }`; anything
   else, a region or an account included, is refused. `ready = "running"` returns once the instance
-  is running, without ssh (its `run` and `copy` then raise). `ssh_cidr` admits ssh from that CIDR
-  instead of the launching machine's address, which is otherwise looked up. The handle is `{ id, ip, private_ip, zone, url, run_tag, expires,
-  run(argv, { timeout? }), copy(src, dst, { timeout? }) }`.
+  is running, without ssh (its `run` and `copy` then raise). `ssh_cidr` admits ssh from that CIDR,
+  /16 or narrower, instead of the launching machine's address, which is otherwise looked up. The
+  handle is `{ id, ip, private_ip, zone, url, run_tag, expires, run(argv, { timeout? }),
+  copy(src, dst, { timeout? }) }`.
+- `user_data` is any cloud-init input (`#cloud-config`, a `#!` script, `#include`, ...). It boots as a
+  second MIME part beside the package's own `#cloud-config`. A `#cloud-config` of yours appends to
+  the package's lists, so your `runcmd` runs and the `max_life` shutdown stays. The whole must fit
+  EC2's 16 KB limit.
 - `ec2.preflight(target)` confirms the session's account (by `account` id, `account_name`, or both)
   and raises on a mismatch. Every other function runs it first.
 - `ec2.expired(target)` lists your own expired resources and changes nothing; `ec2.sweep(target)`
-  removes them: instances, security groups and key pairs
-  tagged `Prova=ec2` and `Owner=<whoami>` whose `ProvaExpires` has passed.
+  removes them, warning and carrying on past any it can't: instances, security groups and key pairs
+  tagged `Prova=ec2`, `Owner=<whoami>` and `OwnerUserId=<your sts UserId>` whose `ProvaExpires` has
+  passed.
 - `ec2.state(id, target)` is an instance's state name.
 - `ec2.capabilities.aws_session(target)` backs a capability: a live session in the target account.
 - `ec2.timeouts` holds the time limits (`aws`, `wait`, `ssh`, `release`); a consumer may change them.
@@ -68,8 +74,13 @@ AWS Emulator.
 - IMDSv2 required, encrypted volumes, and shutdown behaviour `terminate`. The volume settings apply
   to the image's own root device, whatever its name.
 - A maximum life (`max_life`, default `4h`): cloud-init schedules `shutdown -P`, so an instance whose
-  holder died ends itself.
-- Tags `Prova=ec2`, `ProvaRun`, `Owner` and `ProvaExpires` on everything it creates.
+  holder died ends itself, if the guest runs that shutdown. It doesn't on a hung guest, after a
+  reboot, after `shutdown -c`, or on an image without cloud-init. Only `ec2.sweep` removes what's left
+  then, and the package never runs it by itself: schedule it (a cron workflow, for example) wherever
+  instances are launched unattended.
+- Tags `Prova=ec2`, `ProvaRun`, `Owner`, `OwnerUserId` and `ProvaExpires` on everything it creates.
+  `OwnerUserId` is the session's `UserId` from `sts get-caller-identity`. It tells apart callers that
+  share a user name, such as every GitHub runner's `runner`.
 
 Teardown runs in reverse: terminate and wait (a failure raises, naming the run tag), then delete the
 security group and the key pair (a failure warns).
@@ -90,8 +101,8 @@ anchor, and each proof in `proofs/` names the claims it proves with `covers`.
 Most claims are proven everywhere, CI included, against a scripted AWS CLI that records each call and
 answers as AWS would. Several are proven again against AWS Emulator, through the real AWS CLI, with
 what was made read back: tags, the ingress rule, IMDSv2, encryption, teardown and sweep. Those need
-Docker, curl and the AWS CLI, and never connect to an instance. Two claims, `provisions-an-instance`
-and `ends-itself`, need a real account.
+Docker, curl and the AWS CLI, and never connect to an instance. Three claims, `provisions-an-instance`,
+`user-data-boots` and `ends-itself`, need a real account.
 CI checks each of the other claims by address with `prova attest <claim>`; `prova attest` with no
 address passes only where the live tier can run.
 

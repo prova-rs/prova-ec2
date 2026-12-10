@@ -25,9 +25,24 @@ local DEFAULT_TYPES = { "t3.*" }
 local DEFAULT_MAX_LIFE = "4h"
 local REQUEST_KEYS = {
 	target = true, type = true, image = true, disk = true, user = true,
-	authorized_keys = true, max_life = true, ready = true, ssh_cidr = true,
+	authorized_keys = true, max_life = true, ready = true, ssh_cidr = true, user_data = true,
+}
+-- EC2 caps user data at 16 KB once base64-encoded, which is 12288 bytes before encoding.
+local USER_DATA_LIMIT = 12288
+-- cloud-init part types, by the first line of the part. Longer prefixes come first, so
+-- #cloud-config-archive is not read as #cloud-config.
+local PART_TYPES = {
+	{ "#cloud-config-archive", "text/cloud-config-archive" },
+	{ "#cloud-config-jsonp", "text/cloud-config-jsonp" },
+	{ "#cloud-config", "text/cloud-config" },
+	{ "#cloud-boothook", "text/cloud-boothook" },
+	{ "#part-handler", "text/part-handler" },
+	{ "#include", "text/x-include-url" },
+	{ "## template: jinja", "text/jinja2" },
+	{ "#!", "text/x-shellscript" },
 }
 local READY = { ssh = true, running = true }
+local MIN_SSH_PREFIX = 16
 
 local function join(...)
 	local all = {}
@@ -101,11 +116,15 @@ end
 --- both. Raises on a mismatch; returns what it confirmed.
 function M.preflight(target)
 	check_target(target)
-	local who = call(target, { "sts", "get-caller-identity", "--query", "Account", "--output", "text" })
+	local who = call(target, { "sts", "get-caller-identity", "--query", "[Account,UserId]", "--output", "text" })
 	if not who:ok() then
 		error("ec2: no AWS session for profile " .. tostring(target.profile) .. ":\n" .. trim(who.stderr), 0)
 	end
-	local confirmed = { account = trim(who.stdout), region = target.region, profile = target.profile }
+	local account, user_id = trim(who.stdout):match("^(%S+)%s+(%S+)$")
+	if not account then
+		error("ec2: sts get-caller-identity answered no account and user id: " .. trim(who.stdout), 0)
+	end
+	local confirmed = { account = account, user_id = user_id, region = target.region, profile = target.profile }
 	if target.account and confirmed.account ~= target.account then
 		error(string.format("ec2: wrong AWS account: the session is in %s, the target is %s",
 			confirmed.account, target.account), 0)
@@ -144,20 +163,22 @@ local function expired(text, now)
 	return ids
 end
 
--- The Owner tag: the user the process runs as.
+-- The Owner tag: the user the process runs as. OwnerUserId, the session's sts UserId, tells apart
+-- callers that share a local user name, such as every GitHub runner's `runner`.
 local function owner()
 	return local_cmd({ "whoami" })
 end
 
-local function mine()
-	return { "Name=tag:Prova,Values=ec2", "Name=tag:Owner,Values=" .. owner() }
+local function mine(user_id)
+	return { "Name=tag:Prova,Values=ec2", "Name=tag:Owner,Values=" .. owner(), "Name=tag:OwnerUserId,Values=" .. user_id }
 end
 
 --- List the caller's expired prova resources: instances, security groups and key pairs tagged
---- Prova=ec2 and Owner=<whoami> whose ProvaExpires has passed. Changes nothing.
+--- Prova=ec2, Owner=<whoami> and OwnerUserId=<sts UserId> whose ProvaExpires has passed. Changes
+--- nothing.
 function M.expired(target)
-	M.preflight(target)
-	local filters, now = mine(), os.time()
+	local confirmed = M.preflight(target)
+	local filters, now = mine(confirmed.user_id), os.time()
 	return {
 		instances = expired(must(target, join({ "ec2", "describe-instances", "--filters" }, filters,
 			{ "Name=instance-state-name,Values=pending,running,stopping,stopped",
@@ -171,13 +192,19 @@ function M.expired(target)
 end
 
 --- Remove what `expired` lists: terminate the instances, then delete the security groups and key
---- pairs. Returns what it removed.
+--- pairs. A failure warns and the sweep goes on. Returns what it removed.
 function M.sweep(target)
 	local found = M.expired(target)
-	local swept = { instances = found.instances, security_groups = {}, key_pairs = {} }
+	local swept = { instances = {}, security_groups = {}, key_pairs = {} }
 	if #found.instances > 0 then
-		must(target, join({ "ec2", "terminate-instances", "--instance-ids" }, found.instances))
-		must(target, join({ "ec2", "wait", "instance-terminated", "--instance-ids" }, found.instances), M.timeouts.wait)
+		local stop = call(target, join({ "ec2", "terminate-instances", "--instance-ids" }, found.instances))
+		if not stop:ok() then
+			warn("could not terminate expired instances " .. table.concat(found.instances, " ") .. ": " .. trim(stop.stderr))
+		elseif not call(target, join({ "ec2", "wait", "instance-terminated", "--instance-ids" }, found.instances), M.timeouts.wait):ok() then
+			warn("expired instances " .. table.concat(found.instances, " ") .. " did not reach terminated")
+		else
+			swept.instances = found.instances
+		end
 	end
 	for _, sg in ipairs(found.security_groups) do
 		if call(target, { "ec2", "delete-security-group", "--group-id", sg }):ok() then
@@ -194,6 +221,73 @@ function M.sweep(target)
 		end
 	end
 	return swept
+end
+
+local function part_type(text)
+	for _, t in ipairs(PART_TYPES) do
+		if text:sub(1, #t[1]) == t[1] then return t[2] end
+	end
+	return nil
+end
+
+--- The user data an instance boots with: the package's own #cloud-config (the authorized keys, and
+--- the shutdown after `life` minutes), and the caller's `extra` as a second MIME part when given.
+--- A caller's #cloud-config part appends to the package's lists, so its runcmd never replaces the
+--- shutdown. Raises when `extra` is no cloud-init type or the whole exceeds EC2's limit.
+---@param authorized_keys? string[]
+---@param life integer
+---@param extra? string
+---@return string
+function M.user_data(authorized_keys, life, extra)
+	local cloud = { "#cloud-config" }
+	if authorized_keys and #authorized_keys > 0 then
+		cloud[#cloud + 1] = "ssh_authorized_keys:"
+		for _, key in ipairs(authorized_keys) do
+			cloud[#cloud + 1] = "  - " .. string.format("%q", key)
+		end
+	end
+	cloud[#cloud + 1] = "runcmd:"
+	cloud[#cloud + 1] = string.format('  - [shutdown, -P, "+%d"]', life)
+	local own = table.concat(cloud, "\n") .. "\n"
+	local out = own
+	if extra ~= nil then
+		if type(extra) ~= "string" or extra == "" then
+			error("ec2.instance: user_data is a non-empty string of cloud-init input", 0)
+		end
+		local ctype = part_type(extra)
+		if not ctype then
+			error("ec2.instance: user_data must start with a cloud-init type line (#cloud-config, #!, #include, "
+				.. "#cloud-boothook, #part-handler, ## template: jinja); got " .. string.format("%q", extra:sub(1, 40)), 0)
+		end
+		local boundary = "==prova-ec2-" .. string.format("%08x", math.random(0, 0x7fffffff)) .. "=="
+		while own:find(boundary, 1, true) or extra:find(boundary, 1, true) do
+			boundary = "==prova-ec2-" .. string.format("%08x", math.random(0, 0x7fffffff)) .. "=="
+		end
+		local function part(content_type, name, body, merge)
+			local head = {
+				"--" .. boundary,
+				'Content-Type: ' .. content_type .. '; charset="utf-8"',
+				"MIME-Version: 1.0",
+				"Content-Transfer-Encoding: 8bit",
+				'Content-Disposition: attachment; filename="' .. name .. '"',
+			}
+			if merge then head[#head + 1] = "Merge-Type: list(append)+dict(recurse_array)+str()" end
+			return table.concat(head, "\n") .. "\n\n" .. body .. (body:sub(-1) == "\n" and "" or "\n")
+		end
+		out = table.concat({
+			'Content-Type: multipart/mixed; boundary="' .. boundary .. '"',
+			"MIME-Version: 1.0",
+			"",
+			part("text/cloud-config", "prova-ec2.cfg", own, false)
+				.. part(ctype, "user-data", extra, ctype == "text/cloud-config")
+				.. "--" .. boundary .. "--",
+		}, "\n") .. "\n"
+	end
+	if #out > USER_DATA_LIMIT then
+		error(string.format("ec2.instance: the user data is %d bytes, over EC2's limit of %d (16 KB once base64-encoded)",
+			#out, USER_DATA_LIMIT), 0)
+	end
+	return out
 end
 
 ---@param ctx prova.Context
@@ -217,17 +311,32 @@ function M.instance(ctx, opts)
 	if not READY[ready] then
 		error("ec2.instance: ready is \"ssh\" or \"running\"; got " .. tostring(ready), 0)
 	end
-	if opts.ssh_cidr ~= nil and not tostring(opts.ssh_cidr):match("^%d+%.%d+%.%d+%.%d+/%d+$") then
-		error("ec2.instance: ssh_cidr is an IPv4 CIDR, like 203.0.113.7/32; got " .. tostring(opts.ssh_cidr), 0)
+	if opts.ssh_cidr ~= nil then
+		local a, b, c, d, prefix = tostring(opts.ssh_cidr):match("^(%d+)%.(%d+)%.(%d+)%.(%d+)/(%d+)$")
+		local octets_ok = a and tonumber(a) <= 255 and tonumber(b) <= 255 and tonumber(c) <= 255 and tonumber(d) <= 255
+		if not octets_ok then
+			error("ec2.instance: ssh_cidr is an IPv4 CIDR, like 203.0.113.7/32; got " .. tostring(opts.ssh_cidr), 0)
+		end
+		-- Wider than /16 stops being the launching machine's network and starts being the internet.
+		if tonumber(prefix) < MIN_SSH_PREFIX or tonumber(prefix) > 32 then
+			error(string.format("ec2.instance: ssh_cidr must be /%d to /32; %s would open ssh too widely",
+				MIN_SSH_PREFIX, opts.ssh_cidr), 0)
+		end
 	end
-	M.preflight(target)
+	local user_data = M.user_data(opts.authorized_keys, life, opts.user_data)
+	local confirmed = M.preflight(target)
+	local vpc = must(target, { "ec2", "describe-vpcs", "--filters", "Name=is-default,Values=true",
+		"--query", "Vpcs[0].VpcId", "--output", "text" })
+	if vpc == "" or vpc == "None" then
+		error("ec2.instance: " .. target.region .. " has no default VPC to launch into", 0)
+	end
 
 	local user = opts.user or "ubuntu"
 	local runid = string.format("prova-%d-%06d", os.time(), math.random(0, 999999))
 	local expires = os.time() + life * 60
 	local tags = string.format(
-		"[{Key=Name,Value=%s},{Key=Prova,Value=ec2},{Key=ProvaRun,Value=%s},{Key=Owner,Value=%s},{Key=ProvaExpires,Value=%d}]",
-		runid, runid, owner(), expires)
+		"[{Key=Name,Value=%s},{Key=Prova,Value=ec2},{Key=ProvaRun,Value=%s},{Key=Owner,Value=%s},{Key=OwnerUserId,Value=%s},{Key=ProvaExpires,Value=%d}]",
+		runid, runid, owner(), confirmed.user_id, expires)
 
 	-- Teardown runs LIFO, so each piece is deferred as it is made: the instance is terminated
 	-- before its security group and key pair are deleted, which AWS requires.
@@ -242,8 +351,6 @@ function M.instance(ctx, opts)
 		end
 	end)
 
-	local vpc = must(target, { "ec2", "describe-vpcs", "--filters", "Name=is-default,Values=true",
-		"--query", "Vpcs[0].VpcId", "--output", "text" })
 	local sg = must(target, { "ec2", "create-security-group", "--group-name", runid, "--vpc-id", vpc,
 		"--description", "ssh to " .. runid .. " from the machine that launched it",
 		"--tag-specifications", "ResourceType=security-group,Tags=" .. tags, "--query", "GroupId", "--output", "text" })
@@ -255,20 +362,17 @@ function M.instance(ctx, opts)
 			warn("could not delete security group " .. sg .. "; `ec2.sweep` removes it once it expires")
 		end
 	end)
-	local me = opts.ssh_cidr or (local_cmd({ "curl", "-fsS", "https://checkip.amazonaws.com" }) .. "/32")
+	local me = opts.ssh_cidr
+	if not me then
+		local seen = local_cmd({ "curl", "-fsS", "https://checkip.amazonaws.com" })
+		if not seen:match("^%d+%.%d+%.%d+%.%d+$") then
+			error("ec2.instance: checkip.amazonaws.com answered " .. string.format("%q", seen) .. ", not an IPv4 address", 0)
+		end
+		me = seen .. "/32"
+	end
 	must(target, { "ec2", "authorize-security-group-ingress", "--group-id", sg, "--protocol", "tcp", "--port", "22",
 		"--cidr", me })
 
-	-- cloud-init: the keys people use, and the shutdown that ends the instance after max_life.
-	local cloud = { "#cloud-config" }
-	if opts.authorized_keys and #opts.authorized_keys > 0 then
-		cloud[#cloud + 1] = "ssh_authorized_keys:"
-		for _, key in ipairs(opts.authorized_keys) do
-			cloud[#cloud + 1] = "  - " .. string.format("%q", key)
-		end
-	end
-	cloud[#cloud + 1] = "runcmd:"
-	cloud[#cloud + 1] = string.format('  - [shutdown, -P, "+%d"]', life)
 
 	local image = opts.image or must(target, { "ssm", "get-parameter", "--name", IMAGE_PARAMETER,
 		"--query", "Parameter.Value", "--output", "text" })
@@ -283,7 +387,7 @@ function M.instance(ctx, opts)
 		"--key-name", runid, "--security-group-ids", sg,
 		"--metadata-options", "HttpTokens=required,HttpEndpoint=enabled",
 		"--instance-initiated-shutdown-behavior", "terminate",
-		"--user-data", table.concat(cloud, "\n") .. "\n",
+		"--user-data", user_data,
 		"--block-device-mappings", string.format(
 			"DeviceName=%s,Ebs={VolumeSize=%d,VolumeType=gp3,Encrypted=true,DeleteOnTermination=true}", root, opts.disk or 20),
 		"--tag-specifications", "ResourceType=instance,Tags=" .. tags, "ResourceType=volume,Tags=" .. tags,
@@ -304,6 +408,9 @@ function M.instance(ctx, opts)
 	local placed = must(target, { "ec2", "describe-instances", "--instance-ids", id, "--query",
 		"Reservations[0].Instances[0].[PublicIpAddress,PrivateIpAddress,Placement.AvailabilityZone]", "--output", "text" })
 	local ip, private_ip, zone = placed:match("^(%S+)%s+(%S+)%s+(%S+)$")
+	if ready == "ssh" and (not ip or ip == "None") then
+		error("ec2.instance: " .. id .. " has no public IP address to reach over ssh (subnet without public IPs?)", 0)
+	end
 	local at = user .. "@" .. ip
 	local ssh = { "-i", keyfile, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
 		"-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" .. dir .. "/known_hosts",
@@ -314,7 +421,7 @@ function M.instance(ctx, opts)
 	-- not the instance's.
 	if ready == "ssh" then
 		prova.retry(function()
-			return shell.run(join({ "ssh" }, ssh, { at, "true" }), { timeout = "30s" }):ok()
+			return shell.run(join({ "ssh" }, ssh, { "--", at, "true" }), { timeout = "30s" }):ok()
 		end, { timeout = M.timeouts.wait, every = "5s", message = "ssh never answered on " .. ip })
 	end
 
@@ -335,14 +442,14 @@ function M.instance(ctx, opts)
 		if ready ~= "ssh" then error("ec2: " .. id .. " was launched with ready = \"" .. ready .. "\"; it is not reached over ssh", 0) end
 		local quoted = {}
 		for i, a in ipairs(argv) do quoted[i] = "'" .. a:gsub("'", "'\\''") .. "'" end
-		return local_cmd(join({ "ssh" }, ssh, { at, table.concat(quoted, " ") }),
+		return local_cmd(join({ "ssh" }, ssh, { "--", at, table.concat(quoted, " ") }),
 			(run_opts or {}).timeout or M.timeouts.ssh)
 	end
 
 	--- Copy a local file to a path on the instance.
 	function inst:copy(src, dst, run_opts)
 		if ready ~= "ssh" then error("ec2: " .. id .. " was launched with ready = \"" .. ready .. "\"; it is not reached over ssh", 0) end
-		local_cmd(join({ "scp", "-q" }, ssh, { src, at .. ":" .. dst }), (run_opts or {}).timeout or M.timeouts.ssh)
+		local_cmd(join({ "scp", "-q" }, ssh, { "--", src, at .. ":" .. dst }), (run_opts or {}).timeout or M.timeouts.ssh)
 	end
 
 	return inst

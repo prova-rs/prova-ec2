@@ -18,7 +18,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
@@ -33,7 +33,7 @@ jobs:
       # fires it. (The tag push is unaffected either way; that uses the checkout's own credentials,
       # which is why `permissions: contents: write` above is still required.)
       - name: Create Release
-        uses: archetect-actions/repository-release@v1
+        uses: archetect-actions/repository-release@918142dabd01406fe1d22ec0cad0457930f2c8af # v1
         with:
           release_type: ${{ github.event.inputs.release_type }}
           github_token: ${{ secrets.PROVA_DISPATCH_TOKEN }}

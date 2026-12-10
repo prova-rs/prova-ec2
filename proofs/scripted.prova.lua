@@ -18,7 +18,7 @@ local function result(code, stdout, stderr)
 end
 
 local DEFAULTS = {
-	{ "sts get-caller-identity", "111122223333" },
+	{ "sts get-caller-identity", "111122223333\tAROATESTROLE:tester" },
 	{ "account get-account-information", "test (dev)" },
 	{ "describe-vpcs", "vpc-1" },
 	{ "create-security-group", "sg-1" },
@@ -184,7 +184,7 @@ prova.test("each instance gets its own key pair and security group, tagged", { c
 	t:expect(lines(calls, "authorize-security-group-ingress")[1].line):contains("--cidr 1.2.3.4/32")
 	for _, verb in ipairs({ "import-key-pair", "create-security-group", "run-instances" }) do
 		local line = lines(calls, verb)[1].line
-		for _, key in ipairs({ "Key=Prova,Value=ec2", "Key=ProvaRun,", "Key=Owner,Value=tester", "Key=ProvaExpires," }) do
+		for _, key in ipairs({ "Key=Prova,Value=ec2", "Key=ProvaRun,", "Key=Owner,Value=tester", "Key=OwnerUserId,Value=AROATESTROLE:tester", "Key=ProvaExpires," }) do
 			t:expect(line, verb):contains(key)
 		end
 	end
@@ -198,7 +198,12 @@ end)
 
 prova.test("the handle is returned once ssh answers", { covers = C .. "ready-over-ssh" }, function(t)
 	local inst, calls = launch(t)
-	t:expect(#lines(calls, "ssh "), "ssh before return"):gte(1)
+	local probes = 0
+	for _, c in ipairs(calls) do
+		if c.line:match("^ssh %-i ") then probes = probes + 1 end
+	end
+	t:expect(probes, "ssh before return"):gte(1)
+	t:expect(lines(calls, "ssh -i ")[1].line, "the probe"):contains(" -- ubuntu@3.3.3.3 true")
 	t:expect(inst.id):equals("i-1")
 	t:expect(inst.ip):equals("3.3.3.3")
 	t:expect(inst.private_ip):equals("10.0.0.1")
@@ -266,6 +271,7 @@ prova.test("sweep removes only the caller's expired, tagged resources", { covers
 		local line = lines(calls, verb)[1].line
 		t:expect(line, verb):contains("Name=tag:Prova,Values=ec2")
 		t:expect(line, verb):contains("Name=tag:Owner,Values=tester")
+		t:expect(line, verb):contains("Name=tag:OwnerUserId,Values=AROATESTROLE:tester")
 	end
 	t:expect(lines(calls, "terminate-instances")[1].line):contains("i-old")
 	t:expect(lines(calls, "terminate-instances")[1].line):never():contains("i-new")
@@ -339,8 +345,121 @@ prova.test("ssh_cidr replaces the launching address and skips the lookup", { cov
 	t:expect(#lines(calls, "checkip"), "address lookups"):equals(0)
 	t:expect(lines(calls, "authorize-security-group-ingress")[1].line):contains("--cidr 203.0.113.7/32")
 	local calls2 = scripted(t)
-	local ok, err = pcall(ec2.instance, recording_ctx(), { target = TARGET, ssh_cidr = "everyone" })
-	t:expect(ok):is_false()
-	t:expect(tostring(err)):contains("ssh_cidr")
+	for _, bad in ipairs({ "everyone", "0.0.0.0/0", "10.0.0.0/8", "10.1.0.0/15", "300.1.2.3/32", "10.1.2.3/33" }) do
+		local ok, err = pcall(ec2.instance, recording_ctx(), { target = TARGET, ssh_cidr = bad })
+		t:expect(ok, bad):is_false()
+		t:expect(tostring(err), bad):contains("ssh_cidr")
+	end
+	t:expect(#calls2, "commands run"):equals(0)
+	local _, wide = launch(t, { ssh_cidr = "10.1.0.0/16" })
+	t:expect(lines(wide, "authorize-security-group-ingress")[1].line, "a /16"):contains("--cidr 10.1.0.0/16")
+end)
+
+prova.test("a sweep whose terminate fails still deletes the security groups and key pairs", { covers = C .. "sweep" }, function(t)
+	local past = tostring(os.time() - 60)
+	local calls = scripted(t, {
+		["describe-instances --filters"] = result(0, "i-old\t" .. past .. "\n"),
+		["describe-security-groups --filters"] = result(0, "sg-old\t" .. past .. "\n"),
+		["describe-key-pairs --filters"] = result(0, "key-old\t" .. past .. "\n"),
+		["terminate-instances"] = result(1, "", "UnauthorizedOperation"),
+	})
+	local swept = ec2.sweep(TARGET)
+	t:expect(#swept.instances, "instances swept"):equals(0)
+	t:expect(#lines(calls, "--group-id sg-old"), "security group delete"):gte(1)
+	t:expect(#lines(calls, "--key-name key-old"), "key pair delete"):equals(1)
+	t:expect(table.concat(swept.key_pairs, ",")):equals("key-old")
+end)
+
+-- A launch that fails part-way leaves its teardown behind: running it removes whatever was made.
+local function cleaned(t, calls, teardown, made_instance)
+	local from = #calls
+	teardown()
+	local verbs = {}
+	for i = from + 1, #calls do
+		for _, verb in ipairs({ "terminate-instances", "delete-security-group", "delete-key-pair" }) do
+			if calls[i].line:find(verb, 1, true) then verbs[verb] = true end
+		end
+	end
+	t:expect(verbs["terminate-instances"] == true, "instance terminated"):equals(made_instance)
+	t:expect(verbs["delete-security-group"], "security group deleted"):is_true()
+	t:expect(verbs["delete-key-pair"], "key pair deleted"):is_true()
+end
+
+prova.test("a launch that fails part-way is torn down as far as it got", { covers = C .. "teardown" }, function(t)
+	local saved = ec2.timeouts.wait
+	ec2.timeouts.wait = "1s"
+	t:defer(function() ec2.timeouts.wait = saved end)
+	for _, case in ipairs({
+		{ name = "run-instances fails", answers = { ["run-instances"] = result(1, "", "InsufficientInstanceCapacity") }, instance = false },
+		{ name = "the instance never runs", answers = { ["wait instance-running"] = result(255, "", "Waiter InstanceRunning failed") }, instance = true },
+		{ name = "ssh never answers", answers = { ["ssh -i"] = result(255, "", "Connection refused") }, instance = true },
+		{ name = "no public IP", answers = { ["--instance-ids i-1 --query Reservations[0].Instances[0].["] = result(0, "None\t10.0.0.1\tus-east-2a") }, instance = true },
+	}) do
+		local calls = scripted(t, case.answers)
+		local ctx, teardown = recording_ctx()
+		local ok = pcall(ec2.instance, ctx, { target = TARGET })
+		t:expect(ok, case.name):is_false()
+		cleaned(t, calls, teardown, case.instance)
+	end
+end)
+
+prova.test("no default VPC or a bad address lookup is refused before anything is made", { covers = C .. "self-contained" }, function(t)
+	for _, case in ipairs({
+		{ answers = { ["describe-vpcs"] = result(0, "None\n") }, says = "no default VPC" },
+		{ answers = { ["checkip"] = result(0, "<html>captive portal</html>") }, says = "not an IPv4 address" },
+	}) do
+		local calls = scripted(t, case.answers)
+		local ctx, teardown = recording_ctx()
+		local ok, err = pcall(ec2.instance, ctx, { target = TARGET })
+		t:expect(ok):is_false()
+		t:expect(tostring(err)):contains(case.says)
+		t:expect(#lines(calls, "run-instances"), "instances launched"):equals(0)
+		teardown()
+	end
+end)
+
+prova.test("ssh and scp end their options before the destination", { covers = C .. "ready-over-ssh" }, function(t)
+	local inst, calls = launch(t, { user = "-oProxyCommand=evil" })
+	inst:run({ "true" })
+	t:expect(calls[#calls].line):contains(" -- -oProxyCommand=evil@3.3.3.3 ")
+	inst:copy("/etc/hosts", "/tmp/hosts")
+	t:expect(calls[#calls].line):contains(" -- /etc/hosts -oProxyCommand=evil@3.3.3.3:/tmp/hosts")
+end)
+
+prova.test("user_data boots beside the package's cloud-config, and is refused when unknown or too big", { covers = C .. "user-data" }, function(t)
+	local _, plain = launch(t)
+	local single = lines(plain, "run-instances")[1].line
+	t:expect(single):contains("--user-data #cloud-config")
+	t:expect(single):never():contains("multipart")
+
+	local mine = "#cloud-config\nruncmd:\n  - [sh, -c, 'echo hi > /var/tmp/x']\n"
+	local _, calls = launch(t, { user_data = mine, max_life = "90m" })
+	local run = lines(calls, "run-instances")[1].line
+	t:expect(run):contains("Content-Type: multipart/mixed; boundary=")
+	t:expect(run):contains('Content-Disposition: attachment; filename="prova-ec2.cfg"')
+	t:expect(run):contains('[shutdown, -P, "+90"]')
+	t:expect(run):contains("echo hi > /var/tmp/x")
+	t:expect(run):contains("Merge-Type: list(append)+dict(recurse_array)+str()")
+	local _, n = run:gsub('Content%-Type: text/cloud%-config; charset="utf%-8"', "")
+	t:expect(n, "cloud-config parts"):equals(2)
+
+	for first, ctype in pairs({
+		["#!/bin/sh\necho hi\n"] = "text/x-shellscript",
+		["#cloud-config-archive\n- type: text/cloud-config\n"] = "text/cloud-config-archive",
+		["#include\nhttps://example.com/x\n"] = "text/x-include-url",
+	}) do
+		local _, c = launch(t, { user_data = first })
+		local line = lines(c, "run-instances")[1].line
+		t:expect(line, ctype):contains("Content-Type: " .. ctype .. ";")
+		t:expect(line, ctype):contains('[shutdown, -P, "+240"]')
+		t:expect(line:find("Merge-Type", 1, true), ctype .. " carries no merge type"):is_nil()
+	end
+
+	local calls2 = scripted(t)
+	for _, bad in ipairs({ "echo no type line", "", "#cloud-config\n" .. string.rep("x", 13000) }) do
+		local ok, err = pcall(ec2.instance, recording_ctx(), { target = TARGET, user_data = bad })
+		t:expect(ok, bad:sub(1, 20)):is_false()
+		t:expect(tostring(err), bad:sub(1, 20)):contains("user")
+	end
 	t:expect(#calls2, "commands run"):equals(0)
 end)

@@ -36,6 +36,10 @@ local function whoami()
 	return (shell.run({ "whoami" }, { timeout = "10s", check = true }).stdout:gsub("%s+$", ""))
 end
 
+local function user_id(e)
+	return e:aws({ "sts", "get-caller-identity", "--query", "UserId", "--output", "text" })
+end
+
 local function launch(ctx, e, extra)
 	local req = {
 		target = target(e), ready = "running", ssh_cidr = CIDR,
@@ -74,7 +78,7 @@ end)
 prova.test("the key pair, security group, instance and volume carry their own tags, and ssh is admitted from one address", { requires = NEEDS, timeout = "600s", covers = C .. "self-contained" }, function(t)
 	local h = t:use(held)
 	local e, inst = h.e, h.inst
-	local want = { Prova = "ec2", ProvaRun = inst.run_tag, Owner = whoami(), ProvaExpires = tostring(inst.expires) }
+	local want = { Prova = "ec2", ProvaRun = inst.run_tag, Owner = whoami(), OwnerUserId = user_id(e), ProvaExpires = tostring(inst.expires) }
 	local function has_tags(what, list)
 		local got = tags(list)
 		for k, v in pairs(want) do t:expect(got[k], what .. " " .. k):equals(v) end
@@ -141,17 +145,18 @@ end)
 
 prova.test("sweep removes only the caller's expired, tagged resources", { requires = NEEDS, timeout = "600s", covers = C .. "sweep" }, function(t)
 	local e = t:use(emu)
-	local me, past, future = whoami(), tostring(os.time() - 60), tostring(os.time() + 3600)
+	local me, uid, past, future = whoami(), user_id(e), tostring(os.time() - 60), tostring(os.time() + 3600)
 	local image = e:aws({ "ssm", "get-parameter", "--name", AL2023, "--query", "Parameter.Value", "--output", "text" })
 	local vpc = e:aws({ "ec2", "describe-vpcs", "--filters", "Name=is-default,Values=true", "--query", "Vpcs[0].VpcId", "--output", "text" })
 	local kinds = {
-		{ name = "mine-old", owner = me, expires = past },
-		{ name = "mine-new", owner = me, expires = future },
-		{ name = "theirs-old", owner = "someone-else", expires = past },
+		{ name = "mine-old", owner = me, uid = uid, expires = past },
+		{ name = "mine-new", owner = me, uid = uid, expires = future },
+		{ name = "theirs-old", owner = "someone-else", uid = uid, expires = past },
+		{ name = "same-name-other-session-old", owner = me, uid = "AROAOTHERSESSION:runner", expires = past },
 	}
 	local made = {}
 	for _, k in ipairs(kinds) do
-		local spec = string.format("Tags=[{Key=Prova,Value=ec2},{Key=Owner,Value=%s},{Key=ProvaExpires,Value=%s}]", k.owner, k.expires)
+		local spec = string.format("Tags=[{Key=Prova,Value=ec2},{Key=Owner,Value=%s},{Key=OwnerUserId,Value=%s},{Key=ProvaExpires,Value=%s}]", k.owner, k.uid, k.expires)
 		local name = "sweep-" .. k.name .. "-" .. os.time()
 		made[k.name] = {
 			key = name,
@@ -173,7 +178,7 @@ prova.test("sweep removes only the caller's expired, tagged resources", { requir
 	t:expect(table.concat(swept.instances, ",")):equals(made["mine-old"].id)
 	t:expect(ec2.state(made["mine-old"].id, target(e))):equals("terminated")
 	t:expect(shell.run({ "aws", "ec2", "describe-key-pairs", "--key-names", made["mine-old"].key }, { env = e.env, timeout = "60s" }):ok()):is_false()
-	for _, keep in ipairs({ "mine-new", "theirs-old" }) do
+	for _, keep in ipairs({ "mine-new", "theirs-old", "same-name-other-session-old" }) do
 		t:expect(ec2.state(made[keep].id, target(e)), keep):never():equals("terminated")
 		t:expect(e:aws({ "ec2", "describe-key-pairs", "--key-names", made[keep].key, "--query", "KeyPairs[0].KeyName", "--output", "text" }), keep):equals(made[keep].key)
 		t:expect(e:aws({ "ec2", "describe-security-groups", "--group-ids", made[keep].sg, "--query", "SecurityGroups[0].GroupId", "--output", "text" }), keep):equals(made[keep].sg)

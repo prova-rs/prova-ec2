@@ -21,7 +21,7 @@ results are what the claims say, which the scripted CLI cannot. These proofs nee
 the AWS CLI, and never connect to an instance: the emulator's instances run nothing, and the
 addresses it reports can be real AWS addresses.
 
-Two claims, `provisions-an-instance` and `ends-itself`, need a real AWS account. Their proofs read
+Three claims, `provisions-an-instance`, `user-data-boots` and `ends-itself`, need a real AWS account. Their proofs read
 the target from `PROVA_EC2_ACCOUNT_NAME` (or `PROVA_EC2_ACCOUNT`) and `PROVA_EC2_REGION`, and skip
 without them or without a live session.
 
@@ -59,10 +59,13 @@ A request's instance type must match one of the target's `instance_types` patter
 
 <!-- claim: self-contained -->
 Each instance gets its own key pair, made from a fresh ed25519 key, and its own security group
-that admits ssh only from the launching machine's address, or from the request's `ssh_cidr` when it
-names one. Nothing shared is changed. The
-instance, its volumes, its security group and its key pair carry the tags `Prova=ec2`,
-`ProvaRun=<run id>`, `Owner=<user>` (the user the process runs as, from `whoami`) and `ProvaExpires=<epoch seconds>`.
+that admits ssh only from the launching machine's address (looked up, and refused unless it is an
+IPv4 address), or from the request's `ssh_cidr` when it names one, which must be /16 or narrower. It
+launches into the region's default VPC, and without one it raises before anything is made. Nothing
+shared is changed. The instance, its volumes, its security group and its key pair carry the tags
+`Prova=ec2`, `ProvaRun=<run id>`, `Owner=<user>` (the user the process runs as, from `whoami`),
+`OwnerUserId=<user id>` (the session's `UserId` from `sts get-caller-identity`, which tells apart
+callers sharing a user name, such as every CI runner's `runner`) and `ProvaExpires=<epoch seconds>`.
 
 <!-- claim: hardened-launch -->
 The instance requires IMDSv2 (`HttpTokens=required`), every EBS volume is encrypted, and it shuts
@@ -72,17 +75,31 @@ whatever its name.
 <!-- claim: max-life -->
 The instance ends itself after `max_life` (default `4h`): cloud-init schedules `shutdown -P`, and
 shutting down terminates it. `ProvaExpires` is the launch time plus `max_life`. A holder that dies
-without tearing down cannot leave the instance running past it.
+without tearing down does not leave the instance running past it, as long as the guest runs that
+shutdown. That depends on the guest: it does not fire on a hung guest, after a reboot, after
+`shutdown -c`, or on an image without cloud-init. Only `sweep` removes what the guest leaves, and the
+package never runs it on its own; schedule it where instances are launched unattended.
 
 <!-- claim: authorized-keys -->
 Public keys in the request's `authorized_keys` are let in through cloud-init, besides the
 instance's own key, which never goes into an ssh agent.
 
+<!-- claim: user-data -->
+A request may carry `user_data`, any cloud-init input whose first line names its type
+(`#cloud-config`, `#!`, `#include`, `#cloud-boothook`, `#part-handler`, `## template: jinja`). It
+boots beside the package's own `#cloud-config`, as a second part of a MIME multipart: neither
+replaces the other, and a caller's `#cloud-config` appends to the package's lists, so its `runcmd`
+never displaces the `max_life` shutdown. Without `user_data` the instance boots with the package's
+`#cloud-config` alone. A `user_data` of no known type, or user data over EC2's limit (16 KB once
+base64-encoded), is refused before any command runs.
+
 <!-- claim: ready-over-ssh -->
 `instance` returns only once ssh answers. A request with `ready = "running"` returns once the
 instance is running instead, never connects to it, and its `run` and `copy` raise. The handle carries `id`, `ip`, `private_ip`, `zone`,
 `url` (`ssh://<user>@<ip>`) and `run_tag`, with `run(argv)` and `copy(src, dst)` over the
-instance's own key.
+instance's own key. `ssh` and `scp` take `--` before the destination and the paths, so no part of a
+request is read as an option. An instance without a public address raises at once instead of
+waiting on ssh.
 
 <!-- claim: bounded -->
 Every command has a time limit. AWS calls default to 120 seconds, waits for an instance's state to
@@ -94,18 +111,26 @@ theirs.
 <!-- claim: teardown -->
 Teardown runs in reverse: the instance is terminated and waited on, then its security group is
 deleted, then its key pair. A failed termination raises, naming the run tag that finds the
-instance. A failed security group or key pair deletion warns on stderr and does not raise.
+instance. A failed security group or key pair deletion warns on stderr and does not raise. A launch
+that fails part-way, at `run-instances`, while waiting for it to run, or while waiting for ssh, is
+torn down as far as it got.
 
 <!-- claim: sweep -->
-`expired(target)` lists the caller's instances, security groups and key pairs tagged `Prova=ec2`
-whose `ProvaExpires` has passed, and changes nothing. `sweep(target)` terminates those instances,
-then deletes those security groups and key pairs, and returns what it removed. Neither touches
-anything without those tags or owned by someone else.
+`expired(target)` lists the caller's instances, security groups and key pairs: those tagged
+`Prova=ec2` with the caller's `Owner` and `OwnerUserId`, whose `ProvaExpires` has passed. It changes
+nothing. `sweep(target)` terminates those instances, then deletes those security groups and key
+pairs, and returns what it removed. A failure warns and the sweep goes on to the rest. Neither
+touches anything without those tags or owned by someone else.
 
 ## On a real account
 
 <!-- claim: provisions-an-instance -->
-In a real account, an instance comes up, answers over ssh, and is terminated when its scope ends.
+In a real account, an instance comes up with its root volume as its only volume, encrypted, on the
+image's own root device, answers over ssh, and is terminated when its scope ends.
+
+<!-- claim: user-data-boots -->
+In a real account, a request's `user_data` runs on first boot, and the `max_life` shutdown is still
+scheduled beside it.
 
 <!-- claim: ends-itself -->
 In a real account, an instance with a short `max_life` terminates itself with nothing else acting
