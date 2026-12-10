@@ -1,0 +1,6 @@
+.DS_Store
+/.prova
+# Generated LuaLS IDE artifacts: prova writes these when the self-test runs.
+# The shipped stub is library/ec2.lua (committed); these are regenerated.
+/annotations/
+/.luarc.json
