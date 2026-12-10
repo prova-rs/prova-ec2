@@ -25,8 +25,9 @@ local DEFAULT_TYPES = { "t3.*" }
 local DEFAULT_MAX_LIFE = "4h"
 local REQUEST_KEYS = {
 	target = true, type = true, image = true, disk = true, user = true,
-	authorized_keys = true, max_life = true,
+	authorized_keys = true, max_life = true, ready = true, ssh_cidr = true,
 }
+local READY = { ssh = true, running = true }
 
 local function join(...)
 	local all = {}
@@ -48,9 +49,13 @@ local function check_target(target)
 	if type(target) ~= "table" or not target.region or not (target.account or target.account_name) then
 		error("ec2: a target names its region and its account (account or account_name)", 0)
 	end
+	if target.env ~= nil and type(target.env) ~= "table" then
+		error("ec2: a target's env is a table of environment variables", 0)
+	end
 end
 
--- Every call names the target's profile and region: never a default or the environment's.
+-- Every call names the target's profile and region: never a default or the environment's. The
+-- target's env goes to AWS commands only, never to ssh, scp or curl.
 local function aws_argv(target, args)
 	local argv = { "aws" }
 	if target.profile then argv = join(argv, { "--profile", target.profile }) end
@@ -58,7 +63,7 @@ local function aws_argv(target, args)
 end
 
 local function call(target, args, timeout)
-	return shell.run(aws_argv(target, args), { timeout = timeout or M.timeouts.aws })
+	return shell.run(aws_argv(target, args), { timeout = timeout or M.timeouts.aws, env = target.env })
 end
 
 local function must(target, args, timeout)
@@ -208,6 +213,13 @@ function M.instance(ctx, opts)
 			.. table.concat(target.instance_types or DEFAULT_TYPES, ", ") .. ")", 0)
 	end
 	local life = minutes(opts.max_life or DEFAULT_MAX_LIFE)
+	local ready = opts.ready or "ssh"
+	if not READY[ready] then
+		error("ec2.instance: ready is \"ssh\" or \"running\"; got " .. tostring(ready), 0)
+	end
+	if opts.ssh_cidr ~= nil and not tostring(opts.ssh_cidr):match("^%d+%.%d+%.%d+%.%d+/%d+$") then
+		error("ec2.instance: ssh_cidr is an IPv4 CIDR, like 203.0.113.7/32; got " .. tostring(opts.ssh_cidr), 0)
+	end
 	M.preflight(target)
 
 	local user = opts.user or "ubuntu"
@@ -243,7 +255,7 @@ function M.instance(ctx, opts)
 			warn("could not delete security group " .. sg .. "; `ec2.sweep` removes it once it expires")
 		end
 	end)
-	local me = local_cmd({ "curl", "-fsS", "https://checkip.amazonaws.com" }) .. "/32"
+	local me = opts.ssh_cidr or (local_cmd({ "curl", "-fsS", "https://checkip.amazonaws.com" }) .. "/32")
 	must(target, { "ec2", "authorize-security-group-ingress", "--group-id", sg, "--protocol", "tcp", "--port", "22",
 		"--cidr", me })
 
@@ -260,13 +272,20 @@ function M.instance(ctx, opts)
 
 	local image = opts.image or must(target, { "ssm", "get-parameter", "--name", IMAGE_PARAMETER,
 		"--query", "Parameter.Value", "--output", "text" })
+	-- The mapping must name the image's own root device, or it attaches a second volume and the root
+	-- volume keeps the image's defaults: unencrypted, at the image's size.
+	local root = must(target, { "ec2", "describe-images", "--image-ids", image,
+		"--query", "Images[0].RootDeviceName", "--output", "text" })
+	if root == "" or root == "None" then
+		error("ec2.instance: image " .. image .. " has no root device name", 0)
+	end
 	local id = must(target, { "ec2", "run-instances", "--image-id", image, "--instance-type", itype,
 		"--key-name", runid, "--security-group-ids", sg,
 		"--metadata-options", "HttpTokens=required,HttpEndpoint=enabled",
 		"--instance-initiated-shutdown-behavior", "terminate",
 		"--user-data", table.concat(cloud, "\n") .. "\n",
 		"--block-device-mappings", string.format(
-			"DeviceName=/dev/sda1,Ebs={VolumeSize=%d,VolumeType=gp3,Encrypted=true,DeleteOnTermination=true}", opts.disk or 20),
+			"DeviceName=%s,Ebs={VolumeSize=%d,VolumeType=gp3,Encrypted=true,DeleteOnTermination=true}", root, opts.disk or 20),
 		"--tag-specifications", "ResourceType=instance,Tags=" .. tags, "ResourceType=volume,Tags=" .. tags,
 		"--query", "Instances[0].InstanceId", "--output", "text" })
 	ctx:defer(function()
@@ -290,10 +309,14 @@ function M.instance(ctx, opts)
 		"-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" .. dir .. "/known_hosts",
 		"-o", "ConnectTimeout=5" }
 
-	-- Running is the API's word; ready is ssh answering, which is what a consumer uses.
-	prova.retry(function()
-		return shell.run(join({ "ssh" }, ssh, { at, "true" }), { timeout = "30s" }):ok()
-	end, { timeout = M.timeouts.wait, every = "5s", message = "ssh never answered on " .. ip })
+	-- Running is the API's word; ready is ssh answering, which is what a consumer uses. A request
+	-- for "running" never reaches the instance, so it suits an API stand-in whose addresses are
+	-- not the instance's.
+	if ready == "ssh" then
+		prova.retry(function()
+			return shell.run(join({ "ssh" }, ssh, { at, "true" }), { timeout = "30s" }):ok()
+		end, { timeout = M.timeouts.wait, every = "5s", message = "ssh never answered on " .. ip })
+	end
 
 	local inst = {
 		url = "ssh://" .. at,
@@ -309,6 +332,7 @@ function M.instance(ctx, opts)
 
 	--- Run argv on the instance over ssh; returns stdout and raises on a non-zero exit.
 	function inst:run(argv, run_opts)
+		if ready ~= "ssh" then error("ec2: " .. id .. " was launched with ready = \"" .. ready .. "\"; it is not reached over ssh", 0) end
 		local quoted = {}
 		for i, a in ipairs(argv) do quoted[i] = "'" .. a:gsub("'", "'\\''") .. "'" end
 		return local_cmd(join({ "ssh" }, ssh, { at, table.concat(quoted, " ") }),
@@ -317,6 +341,7 @@ function M.instance(ctx, opts)
 
 	--- Copy a local file to a path on the instance.
 	function inst:copy(src, dst, run_opts)
+		if ready ~= "ssh" then error("ec2: " .. id .. " was launched with ready = \"" .. ready .. "\"; it is not reached over ssh", 0) end
 		local_cmd(join({ "scp", "-q" }, ssh, { src, at .. ":" .. dst }), (run_opts or {}).timeout or M.timeouts.ssh)
 	end
 

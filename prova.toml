@@ -22,9 +22,14 @@ prova = ">= 0.30.18"
 #   ec2 = { git = "https://github.com/prova-rs/prova-ec2", tag = "v1" }
 [dependencies]
 ec2 = { path = "." }
+# The emulated tier's AWS stand-in. Pinned to prova-aws-emulator#1's head until it is released;
+# proofs/upstream.prova.lua says when to move the pin to the tag.
+aws_emulator = { git = "https://github.com/prova-rs/prova-aws-emulator", rev = "b885855d4fb52515aeb27c45b287ae625f8be6f4" }
 
 [run]
 proofs = ["proofs"]
+# A due upstream reminder fails the run: each one is a pin or workaround that must move.
+heed = ["upstream"]
 
 # The design docs are the spec: each normative sentence in docs/design/ carries a `<!-- claim: id -->`
 # anchor, and each proof names the claims it proves with `covers`.

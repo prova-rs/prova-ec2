@@ -23,6 +23,7 @@ local DEFAULTS = {
 	{ "describe-vpcs", "vpc-1" },
 	{ "create-security-group", "sg-1" },
 	{ "ssm get-parameter", "ami-1" },
+	{ "describe-images", "/dev/sda1" },
 	{ "run-instances", "i-1" },
 	{ "--instance-ids i-1 --query Reservations[0].Instances[0].[", "3.3.3.3\t10.0.0.1\tus-east-2a" },
 	{ "checkip", "1.2.3.4" },
@@ -157,6 +158,9 @@ prova.test("the launch requires IMDSv2, encrypts its volumes and terminates on s
 	t:expect(run):contains("HttpTokens=required")
 	t:expect(run):contains("Encrypted=true")
 	t:expect(run):contains("--instance-initiated-shutdown-behavior terminate")
+	t:expect(run):contains("DeviceName=/dev/sda1,")
+	local _, other = launch(t, { image = "ami-al2023" }, { ["describe-images --image-ids ami-al2023"] = result(0, "/dev/xvda\n") })
+	t:expect(lines(other, "run-instances")[1].line, "an image whose root device is /dev/xvda"):contains("DeviceName=/dev/xvda,")
 end)
 
 prova.test("an instance ends itself after its max life", { covers = C .. "max-life" }, function(t)
@@ -286,4 +290,57 @@ prova.test("expired lists the caller's expired, tagged resources and changes not
 	for _, verb in ipairs({ "terminate-instances", "delete-security-group", "delete-key-pair" }) do
 		t:expect(#lines(calls, verb), verb):equals(0)
 	end
+end)
+
+prova.test("a target's env goes to every AWS command and nothing else", { covers = C .. "target-env" }, function(t)
+	local env = { AWS_ENDPOINT_URL = "https://127.0.0.1:1", AWS_PROFILE = "default" }
+	local target = { account_name = TARGET.account_name, region = TARGET.region, env = env }
+	local inst, calls, teardown = launch(t, { target = target })
+	inst:run({ "true" })
+	teardown()
+	local aws, other = 0, 0
+	for _, c in ipairs(calls) do
+		if c.line:match("^aws ") then
+			aws = aws + 1
+			t:expect(rawequal(c.opts.env, env), c.line):is_true()
+		else
+			other = other + 1
+			t:expect(c.opts.env, c.line):is_nil()
+		end
+	end
+	t:expect(aws, "aws commands"):gte(10)
+	t:expect(other, "ssh, scp, curl and ssh-keygen commands"):gte(3)
+	local ok, err = pcall(ec2.preflight, { account_name = "x", region = "us-east-2", env = "AWS_PROFILE=default" })
+	t:expect(ok):is_false()
+	t:expect(tostring(err)):contains("env")
+end)
+
+prova.test("ready = running returns without ssh, and the handle refuses ssh", { covers = C .. "ready-over-ssh" }, function(t)
+	local inst, calls = launch(t, { ready = "running" })
+	for _, c in ipairs(calls) do
+		t:expect(c.line:match("^ssh ") == nil, c.line):is_true()
+	end
+	t:expect(#lines(calls, "wait instance-running")):equals(1)
+	t:expect(inst.id):equals("i-1")
+	local ok, err = pcall(inst.run, inst, { "true" })
+	t:expect(ok):is_false()
+	t:expect(tostring(err)):contains("ready")
+	ok = pcall(inst.copy, inst, "/etc/hosts", "/tmp/hosts")
+	t:expect(ok, "copy"):is_false()
+	local calls2 = scripted(t)
+	ok, err = pcall(ec2.instance, recording_ctx(), { target = TARGET, ready = "soon" })
+	t:expect(ok):is_false()
+	t:expect(tostring(err)):contains("ready")
+	t:expect(#calls2, "commands run"):equals(0)
+end)
+
+prova.test("ssh_cidr replaces the launching address and skips the lookup", { covers = C .. "self-contained" }, function(t)
+	local _, calls = launch(t, { ssh_cidr = "203.0.113.7/32" })
+	t:expect(#lines(calls, "checkip"), "address lookups"):equals(0)
+	t:expect(lines(calls, "authorize-security-group-ingress")[1].line):contains("--cidr 203.0.113.7/32")
+	local calls2 = scripted(t)
+	local ok, err = pcall(ec2.instance, recording_ctx(), { target = TARGET, ssh_cidr = "everyone" })
+	t:expect(ok):is_false()
+	t:expect(tostring(err)):contains("ssh_cidr")
+	t:expect(#calls2, "commands run"):equals(0)
 end)

@@ -8,6 +8,7 @@
 ---@field account_name? string        the account name the session must be in
 ---@field profile? string             the AWS profile to use
 ---@field instance_types? string[]    allowed instance type patterns (default { "t3.*" })
+---@field env? table<string,string>   environment every AWS command runs with (e.g. aws_emulator's env)
 
 ---@class ec2.Request
 ---@field target ec2.Target           where to act; a request cannot name a region or account of its own
@@ -17,6 +18,8 @@
 ---@field user? string                ssh user (default ubuntu)
 ---@field authorized_keys? string[]   public keys let in besides the instance's own (through cloud-init)
 ---@field max_life? string            how long before it ends itself, like "90m" or "4h" (default "4h")
+---@field ready? "ssh"|"running"      return once ssh answers (default) or once it is running, never connecting
+---@field ssh_cidr? string            admit ssh from this IPv4 CIDR instead of the launching address
 
 ---@class ec2.RunOpts
 ---@field timeout? string             overrides ec2.timeouts.ssh
@@ -33,7 +36,8 @@
 ---@field ssh string        the ssh command that reaches it with its own key
 local Instance = {}
 
---- Run argv on the instance over ssh; returns stdout and raises on a non-zero exit.
+--- Run argv on the instance over ssh; returns stdout and raises on a non-zero exit, or when the
+--- instance was launched with ready = "running".
 ---@param argv string[]
 ---@param opts? ec2.RunOpts
 ---@return string

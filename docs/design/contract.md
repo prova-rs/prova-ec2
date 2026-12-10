@@ -14,6 +14,13 @@ replaces `shell.run` with a scripted CLI that records every call and answers as 
 proves the commands the package sends, in order, and what it does with each answer. Those proofs
 run everywhere, including CI, and cost nothing.
 
+Some claims are also proven against [AWS Emulator](https://github.com/aws/aws-emulator), run by the
+`aws_emulator` package: the same commands go through the real AWS CLI to an API that answers as AWS
+does, and the proofs read back what was made. That shows the commands are well formed and their
+results are what the claims say, which the scripted CLI cannot. These proofs need Docker, curl and
+the AWS CLI, and never connect to an instance: the emulator's instances run nothing, and the
+addresses it reports can be real AWS addresses.
+
 Two claims, `provisions-an-instance` and `ends-itself`, need a real AWS account. Their proofs read
 the target from `PROVA_EC2_ACCOUNT_NAME` (or `PROVA_EC2_ACCOUNT`) and `PROVA_EC2_REGION`, and skip
 without them or without a live session.
@@ -40,6 +47,10 @@ Every AWS command names the target's region with `--region`, never a profile's o
 environment's default. A request that names a `region`, an `account`, or any option the request does
 not take is refused before any command runs.
 
+<!-- claim: target-env -->
+A target may carry `env`, a table of environment variables that every AWS command runs with, such
+as `aws_emulator`'s `env`. `ssh`, `scp`, `curl` and `ssh-keygen` never run with it.
+
 <!-- claim: types-allowed -->
 A request's instance type must match one of the target's `instance_types` patterns (default
 `t3.*`). Any other type is refused before any command runs.
@@ -48,13 +59,15 @@ A request's instance type must match one of the target's `instance_types` patter
 
 <!-- claim: self-contained -->
 Each instance gets its own key pair, made from a fresh ed25519 key, and its own security group
-that admits ssh only from the launching machine's address. Nothing shared is changed. The
+that admits ssh only from the launching machine's address, or from the request's `ssh_cidr` when it
+names one. Nothing shared is changed. The
 instance, its volumes, its security group and its key pair carry the tags `Prova=ec2`,
 `ProvaRun=<run id>`, `Owner=<user>` (the user the process runs as, from `whoami`) and `ProvaExpires=<epoch seconds>`.
 
 <!-- claim: hardened-launch -->
 The instance requires IMDSv2 (`HttpTokens=required`), every EBS volume is encrypted, and it shuts
-down to `terminate`.
+down to `terminate`. The volume settings, `disk` included, apply to the image's own root device,
+whatever its name.
 
 <!-- claim: max-life -->
 The instance ends itself after `max_life` (default `4h`): cloud-init schedules `shutdown -P`, and
@@ -66,7 +79,8 @@ Public keys in the request's `authorized_keys` are let in through cloud-init, be
 instance's own key, which never goes into an ssh agent.
 
 <!-- claim: ready-over-ssh -->
-`instance` returns only once ssh answers. The handle carries `id`, `ip`, `private_ip`, `zone`,
+`instance` returns only once ssh answers. A request with `ready = "running"` returns once the
+instance is running instead, never connects to it, and its `run` and `copy` raise. The handle carries `id`, `ip`, `private_ip`, `zone`,
 `url` (`ssh://<user>@<ip>`) and `run_tag`, with `run(argv)` and `copy(src, dst)` over the
 instance's own key.
 

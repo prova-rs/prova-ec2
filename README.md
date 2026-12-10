@@ -40,8 +40,10 @@ topology and every request through it.
 ## API
 
 - `ec2.instance(ctx, request)` launches one instance and returns once ssh answers. The request is
-  `{ target, type?, image?, disk?, user?, authorized_keys?, max_life? }`; anything else, a region or
-  an account included, is refused. The handle is `{ id, ip, private_ip, zone, url, run_tag, expires,
+  `{ target, type?, image?, disk?, user?, authorized_keys?, max_life?, ready?, ssh_cidr? }`; anything
+  else, a region or an account included, is refused. `ready = "running"` returns once the instance
+  is running, without ssh (its `run` and `copy` then raise). `ssh_cidr` admits ssh from that CIDR
+  instead of the launching machine's address, which is otherwise looked up. The handle is `{ id, ip, private_ip, zone, url, run_tag, expires,
   run(argv, { timeout? }), copy(src, dst, { timeout? }) }`.
 - `ec2.preflight(target)` confirms the session's account (by `account` id, `account_name`, or both)
   and raises on a mismatch. Every other function runs it first.
@@ -52,15 +54,19 @@ topology and every request through it.
 - `ec2.capabilities.aws_session(target)` backs a capability: a live session in the target account.
 - `ec2.timeouts` holds the time limits (`aws`, `wait`, `ssh`, `release`); a consumer may change them.
 
-A target is `{ region, account? , account_name?, profile?, instance_types? }`. `instance_types` is
-an allow-list of patterns, `t3.*` by default.
+A target is `{ region, account? , account_name?, profile?, instance_types?, env? }`.
+`instance_types` is an allow-list of patterns, `t3.*` by default. `env` is a table of environment
+variables every AWS command runs with, and nothing else. Set it to
+[prova-aws-emulator](https://github.com/prova-rs/prova-aws-emulator)'s `env` to aim the package at
+AWS Emulator.
 
 ## What an instance gets
 
 - Its own ed25519 key pair and its own security group (ssh only from the launching address). Nothing
   shared is changed, and no key goes into an ssh agent; `authorized_keys` lets people in through
   cloud-init.
-- IMDSv2 required, encrypted volumes, and shutdown behaviour `terminate`.
+- IMDSv2 required, encrypted volumes, and shutdown behaviour `terminate`. The volume settings apply
+  to the image's own root device, whatever its name.
 - A maximum life (`max_life`, default `4h`): cloud-init schedules `shutdown -P`, so an instance whose
   holder died ends itself.
 - Tags `Prova=ec2`, `ProvaRun`, `Owner` and `ProvaExpires` on everything it creates.
@@ -82,7 +88,10 @@ Prova's spec source in `prova.toml`. Each normative statement there carries a `<
 anchor, and each proof in `proofs/` names the claims it proves with `covers`.
 
 Most claims are proven everywhere, CI included, against a scripted AWS CLI that records each call and
-answers as AWS would. Two claims, `provisions-an-instance` and `ends-itself`, need a real account.
+answers as AWS would. Several are proven again against AWS Emulator, through the real AWS CLI, with
+what was made read back: tags, the ingress rule, IMDSv2, encryption, teardown and sweep. Those need
+Docker, curl and the AWS CLI, and never connect to an instance. Two claims, `provisions-an-instance`
+and `ends-itself`, need a real account.
 CI checks each of the other claims by address with `prova attest <claim>`; `prova attest` with no
 address passes only where the live tier can run.
 
@@ -90,6 +99,7 @@ address passes only where the live tier can run.
 
 ```bash
 prova                        # run proofs/ (the live tier skips without its target)
+prova reminders              # what this package waits on upstream; a due one fails the run
 prova package lint init.lua  # check the namespacing grammar
 prova attest                 # every claim proven; needs the live tier's target and session
 prova specs backfill         # every proof backed by a claim

@@ -8,12 +8,17 @@ jobs:
   test:
     name: Lint & self-test
     runs-on: ubuntu-latest
+    # proofs/upstream.prova.lua asks GitHub whether what this package waits on has landed; a token
+    # lifts the anonymous rate limit shared runners hit.
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
 
       # Installs a released prova, puts it on PATH, and runs the suite in prova.toml. The scripted tier
-      # runs against a fake AWS CLI; the live tier skips without PROVA_EC2_REGION and
-      # PROVA_EC2_ACCOUNT_NAME (or PROVA_EC2_ACCOUNT), which CI never sets.
+      # runs against a fake AWS CLI, the emulated tier against AWS Emulator in Docker; the live tier
+      # skips without PROVA_EC2_REGION and PROVA_EC2_ACCOUNT_NAME (or PROVA_EC2_ACCOUNT), which CI
+      # never sets. A due upstream reminder fails this step (prova.toml heeds them).
       - name: Run the package's self-test
         uses: prova-rs/run-action@v1
 
@@ -24,7 +29,7 @@ jobs:
       # here, so attest every other claim by address.
       - name: Every claim this runner can prove, proven
         run: |
-          for claim in namespace target-required account-guard region-pinned types-allowed \
+          for claim in namespace target-required account-guard region-pinned target-env types-allowed \
                        self-contained hardened-launch max-life authorized-keys ready-over-ssh \
                        bounded teardown sweep; do
             prova attest "$claim"
