@@ -21,9 +21,9 @@ local seen = prova.fixture("seen", Scope.File, function() return {} end)
 
 local function aws(tg, args)
 	local argv = { "aws" }
-	if tg.profile then argv[#argv + 1] = "--profile"; argv[#argv + 1] = tg.profile end
-	argv[#argv + 1] = "--region"; argv[#argv + 1] = tg.region
 	for _, a in ipairs(args) do argv[#argv + 1] = a end
+	argv[#argv + 1] = "--region"; argv[#argv + 1] = tg.region
+	if tg.profile then argv[#argv + 1] = "--profile"; argv[#argv + 1] = tg.profile end
 	return json.decode(shell.run(argv, { timeout = "120s", check = true }).stdout)
 end
 

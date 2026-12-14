@@ -71,10 +71,12 @@ end
 
 -- Every call names the target's profile and region: never a default or the environment's. The
 -- target's env goes to AWS commands only, never to ssh, scp or curl.
+-- The command comes first and the global options last, so prova's narration of a slow call,
+-- which it cuts short, still says what the call does.
 local function aws_argv(target, args)
-	local argv = { "aws" }
+	local argv = join({ "aws" }, args, { "--region", target.region })
 	if target.profile then argv = join(argv, { "--profile", target.profile }) end
-	return join(argv, { "--region", target.region }, args)
+	return argv
 end
 
 local function call(target, args, timeout)

@@ -44,7 +44,8 @@ raises on a mismatch. `instance` runs it before its first command that changes a
 
 <!-- claim: region-pinned -->
 Every AWS command names the target's region with `--region`, never a profile's or the
-environment's default. A request that names a `region`, an `account`, or any option the request does
+environment's default. The command comes first and the global options (`--region`, `--profile`)
+last, so a command line cut short still says what it does. A request that names a `region`, an `account`, or any option the request does
 not take is refused before any command runs.
 
 <!-- claim: target-env -->

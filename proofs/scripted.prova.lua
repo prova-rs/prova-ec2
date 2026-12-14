@@ -122,10 +122,14 @@ prova.test("another account is refused before anything is changed", { covers = C
 end)
 
 prova.test("every AWS command names the target's region, and a request cannot choose one", { covers = C .. "region-pinned" }, function(t)
-	local _, calls = launch(t)
+	local profiled = { account_name = TARGET.account_name, region = TARGET.region, profile = "sandbox" }
+	local _, calls = launch(t, { target = profiled })
 	for _, c in ipairs(calls) do
 		if c.line:match("^aws ") then
 			t:expect(c.line, "an aws command"):contains("--region us-east-2")
+			-- The command first: the word after `aws` is the service, never an option.
+			t:expect(c.line:match("^aws (%S+)"):sub(1, 1), c.line):never():equals("-")
+			t:expect(c.line, "global options last"):matches("%-%-region us%-east%-2 %-%-profile sandbox$")
 		end
 	end
 	for _, bad in ipairs({ { region = "eu-west-1" }, { account = "1" }, { bogus = true } }) do
