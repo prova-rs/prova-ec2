@@ -121,17 +121,27 @@ prova.test("another account is refused before anything is changed", { covers = C
 	end
 end)
 
-prova.test("every AWS command names the target's region, and a request cannot choose one", { covers = C .. "region-pinned" }, function(t)
-	local profiled = { account_name = TARGET.account_name, region = TARGET.region, profile = "sandbox" }
+prova.test("every AWS command runs in the target's region, and a request cannot choose one", { covers = C .. "region-pinned" }, function(t)
+	local profiled = { account_name = TARGET.account_name, region = TARGET.region, profile = "sandbox",
+		env = { AWS_REGION = "eu-west-1", AWS_ACCESS_KEY_ID = "AKIAIOSFODNN7EXAMPLE" } }
 	local _, calls = launch(t, { target = profiled })
 	for _, c in ipairs(calls) do
 		if c.line:match("^aws ") then
-			t:expect(c.line, "an aws command"):contains("--region us-east-2")
-			-- The command first: the word after `aws` is the service, never an option.
+			-- The command line is only the command: the word after `aws` is the service.
 			t:expect(c.line:match("^aws (%S+)"):sub(1, 1), c.line):never():equals("-")
-			t:expect(c.line, "global options last"):matches("%-%-region us%-east%-2 %-%-profile sandbox$")
+			t:expect(c.line:find("--region", 1, true), c.line):is_nil()
+			t:expect(c.line:find("--profile", 1, true), c.line):is_nil()
+			t:expect(c.opts.env.AWS_REGION, c.line):equals("us-east-2")
+			t:expect(c.opts.env.AWS_DEFAULT_REGION, c.line):equals("us-east-2")
+			t:expect(c.opts.env.AWS_PROFILE, c.line):equals("sandbox")
+			t:expect(c.opts.env.AWS_ACCESS_KEY_ID, "the target's env keys yield to its profile"):equals("")
+			t:expect(c.opts.env.AWS_SESSION_TOKEN, c.line):equals("")
 		end
 	end
+	local _, bare = launch(t)
+	local first = lines(bare, "sts get-caller-identity")[1]
+	t:expect(first.opts.env.AWS_PROFILE, "no profile, no AWS_PROFILE"):is_nil()
+	t:expect(first.opts.env.AWS_ACCESS_KEY_ID, "no profile, credentials untouched"):is_nil()
 	for _, bad in ipairs({ { region = "eu-west-1" }, { account = "1" }, { bogus = true } }) do
 		local calls2 = scripted(t)
 		local req = { target = TARGET }
@@ -312,7 +322,8 @@ prova.test("a target's env goes to every AWS command and nothing else", { covers
 	for _, c in ipairs(calls) do
 		if c.line:match("^aws ") then
 			aws = aws + 1
-			t:expect(rawequal(c.opts.env, env), c.line):is_true()
+			for k, v in pairs(env) do t:expect(c.opts.env[k], c.line .. " " .. k):equals(v) end
+			t:expect(c.opts.env.AWS_REGION, c.line):equals("us-east-2")
 		else
 			other = other + 1
 			t:expect(c.opts.env, c.line):is_nil()

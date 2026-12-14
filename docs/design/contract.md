@@ -43,14 +43,18 @@ naming the target, before it runs any command.
 raises on a mismatch. `instance` runs it before its first command that changes anything.
 
 <!-- claim: region-pinned -->
-Every AWS command names the target's region with `--region`, never a profile's or the
-environment's default. The command comes first and the global options (`--region`, `--profile`)
-last, so a command line cut short still says what it does. A request that names a `region`, an `account`, or any option the request does
+Every AWS command runs in the target's region, never a profile's or the caller's: the target's
+region is set as `AWS_REGION` and `AWS_DEFAULT_REGION` in the command's environment, over the
+caller's and over the target's `env`. A target's `profile` is set as `AWS_PROFILE`, with the
+credential variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) blanked so
+the profile is what signs. The command line carries neither, so a command line cut short still says
+what it does. A request that names a `region`, an `account`, or any option the request does
 not take is refused before any command runs.
 
 <!-- claim: target-env -->
 A target may carry `env`, a table of environment variables that every AWS command runs with, such
-as `aws_emulator`'s `env`. `ssh`, `scp`, `curl` and `ssh-keygen` never run with it.
+as `aws_emulator`'s `env`, under the region and profile the target names. `ssh`, `scp`, `curl` and
+`ssh-keygen` never run with it.
 
 <!-- claim: types-allowed -->
 A request's instance type must match one of the target's `instance_types` patterns (default

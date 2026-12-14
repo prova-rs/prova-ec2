@@ -22,9 +22,12 @@ local seen = prova.fixture("seen", Scope.File, function() return {} end)
 local function aws(tg, args)
 	local argv = { "aws" }
 	for _, a in ipairs(args) do argv[#argv + 1] = a end
-	argv[#argv + 1] = "--region"; argv[#argv + 1] = tg.region
-	if tg.profile then argv[#argv + 1] = "--profile"; argv[#argv + 1] = tg.profile end
-	return json.decode(shell.run(argv, { timeout = "120s", check = true }).stdout)
+	local env = { AWS_REGION = tg.region, AWS_DEFAULT_REGION = tg.region }
+	if tg.profile then
+		env.AWS_PROFILE = tg.profile
+		env.AWS_ACCESS_KEY_ID, env.AWS_SECRET_ACCESS_KEY, env.AWS_SESSION_TOKEN = "", "", ""
+	end
+	return json.decode(shell.run(argv, { timeout = "120s", env = env, check = true }).stdout)
 end
 
 local up = prova.test("a real instance comes up and answers over ssh", { requires = needs, timeout = "900s",
