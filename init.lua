@@ -71,14 +71,23 @@ end
 
 -- Every call names the target's profile and region: never a default or the environment's. The
 -- target's env goes to AWS commands only, never to ssh, scp or curl.
-local function aws_argv(target, args)
-	local argv = { "aws" }
-	if target.profile then argv = join(argv, { "--profile", target.profile }) end
-	return join(argv, { "--region", target.region }, args)
+-- The argv is only the command, so prova's narration of a slow call says what the call does. The
+-- target's region and profile ride in the environment instead: AWS_REGION and AWS_DEFAULT_REGION
+-- outrank a profile's region and replace the caller's, and with a profile the credential variables
+-- are blanked, because AWS_PROFILE ranks below them where a --profile flag ranked above.
+local function aws_env(target)
+	local env = {}
+	for k, v in pairs(target.env or {}) do env[k] = v end
+	env.AWS_REGION, env.AWS_DEFAULT_REGION = target.region, target.region
+	if target.profile then
+		env.AWS_PROFILE = target.profile
+		env.AWS_ACCESS_KEY_ID, env.AWS_SECRET_ACCESS_KEY, env.AWS_SESSION_TOKEN = "", "", ""
+	end
+	return env
 end
 
 local function call(target, args, timeout)
-	return shell.run(aws_argv(target, args), { timeout = timeout or M.timeouts.aws, env = target.env })
+	return shell.run(join({ "aws" }, args), { timeout = timeout or M.timeouts.aws, env = aws_env(target) })
 end
 
 local function must(target, args, timeout)
