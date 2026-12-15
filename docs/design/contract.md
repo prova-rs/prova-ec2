@@ -139,6 +139,12 @@ anything owned by someone else. Resources tagged before `OwnerUserId` existed ca
 In a real account, an instance comes up with its root volume as its only volume, encrypted, on the
 image's own root device, answers over ssh, and is terminated when its scope ends.
 
+<!-- claim: user-data-private -->
+User data may carry a credential, so it never appears in a command line or an error. It reaches
+the AWS CLI as `--user-data file://<path>`, a 0600 file in a 0700 directory. The file is removed as
+soon as `run-instances` returns, whether the launch succeeded or failed. A failed AWS call's error
+names `--user-data <elided>`, never its value.
+
 <!-- claim: user-data-boots -->
 In a real account, a request's `user_data` runs on first boot, and the `max_life` shutdown is still
 scheduled beside it.

@@ -90,10 +90,22 @@ local function call(target, args, timeout)
 	return shell.run(join({ "aws" }, args), { timeout = timeout or M.timeouts.aws, env = aws_env(target) })
 end
 
+-- Flags whose value may carry a credential: an error names the flag, never its value.
+local PRIVATE_FLAGS = { ["--user-data"] = true }
+
+local function describe(args)
+	local out, hide = {}, false
+	for _, a in ipairs(args) do
+		out[#out + 1] = hide and "<elided>" or a
+		hide = PRIVATE_FLAGS[a] or false
+	end
+	return table.concat(out, " ")
+end
+
 local function must(target, args, timeout)
 	local r = call(target, args, timeout)
 	if not r:ok() then
-		error("aws " .. table.concat(args, " ") .. " failed:\n" .. trim((r.stdout or "") .. (r.stderr or "")), 0)
+		error("aws " .. describe(args) .. " failed:\n" .. trim((r.stdout or "") .. (r.stderr or "")), 0)
 	end
 	return trim(r.stdout)
 end
@@ -417,15 +429,24 @@ function M.instance(ctx, opts)
 	if root == "" or root == "None" then
 		error("ec2.instance: image " .. image .. " has no root device name", 0)
 	end
-	local id = must(target, { "ec2", "run-instances", "--image-id", image, "--instance-type", itype,
+	-- user_data may carry a credential: it reaches the CLI as a 0600 file in a 0700 directory, never
+	-- in argv (which narration, ps and errors show), and the file is gone once run-instances returns.
+	local private = ctx:tempdir("user-data")
+	local_cmd({ "chmod", "700", private })
+	local user_data_file = private .. "/user-data"
+	fs.write(user_data_file, user_data)
+	local_cmd({ "chmod", "600", user_data_file })
+	local launched, id = pcall(must, target, { "ec2", "run-instances", "--image-id", image, "--instance-type", itype,
 		"--key-name", runid, "--security-group-ids", sg,
 		"--metadata-options", "HttpTokens=required,HttpEndpoint=enabled",
 		"--instance-initiated-shutdown-behavior", "terminate",
-		"--user-data", user_data,
+		"--user-data", "file://" .. user_data_file,
 		"--block-device-mappings", string.format(
 			"DeviceName=%s,Ebs={VolumeSize=%d,VolumeType=gp3,Encrypted=true,DeleteOnTermination=true}", root, opts.disk or 20),
 		"--tag-specifications", "ResourceType=instance,Tags=" .. tags, "ResourceType=volume,Tags=" .. tags,
 		"--query", "Instances[0].InstanceId", "--output", "text" })
+	pcall(fs.remove_all, private)
+	if not launched then error(id, 0) end
 	ctx:defer(function()
 		local find = " (find it by tag ProvaRun=" .. runid .. ")"
 		local stop = call(target, { "ec2", "terminate-instances", "--instance-ids", id })

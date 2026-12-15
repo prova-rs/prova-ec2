@@ -7,6 +7,8 @@ local ec2 = require("ec2")
 local C = "docs/design/contract.md#"
 
 local TARGET = { account_name = "test (dev)", region = "us-east-2" }
+-- The real shell.run, kept before any proof replaces it: a fake nested in another must still reach it.
+local REAL_RUN = shell.run
 
 local function result(code, stdout, stderr)
 	return {
@@ -36,8 +38,16 @@ local function scripted(t, answers)
 	local calls = {}
 	local real = shell.run
 	shell.run = function(argv, opts)
-		local line = table.concat(argv, " ")
-		calls[#calls + 1] = { line = line, opts = opts or {} }
+		if argv[1] == "chmod" then return REAL_RUN(argv, opts) end
+		local raw = table.concat(argv, " ")
+		-- `line` shows what reaches AWS: a --user-data file:// read as the CLI reads it. `raw` is the argv.
+		local line, mode = raw, nil
+		local path = raw:match("%-%-user%-data file://(%S+)")
+		if path then
+			line = raw:gsub("file://" .. path:gsub("%p", "%%%0"), (fs.read(path):gsub("%%", "%%%%")), 1)
+			mode = REAL_RUN({ "ls", "-l", path }, { timeout = "10s" }).stdout:sub(1, 10)
+		end
+		calls[#calls + 1] = { line = line, raw = raw, user_data_file = path, user_data_mode = mode, opts = opts or {} }
 		for pattern, answer in pairs(answers or {}) do
 			if line:find(pattern, 1, true) then return answer end
 		end
@@ -507,4 +517,34 @@ prova.test("an IAM user's sweep matches its UserId exactly, and all_owners sweep
 	local ok, err = pcall(ec2.sweep, TARGET, { everyone = true })
 	t:expect(ok):is_false()
 	t:expect(tostring(err)):contains("not a sweep option")
+end)
+
+prova.test("user_data reaches AWS as a private file, never in argv or a failure, and is gone after", { covers = C .. "user-data-private" }, function(t)
+	local marker = "BOOTSTRAP_TOKEN=eyJmarker.secret-value-42"
+	local user_data = "#cloud-config\nwrite_files:\n  - path: /etc/x/install.env\n    content: '" .. marker .. "'\n"
+	for _, case in ipairs({
+		{ name = "a launch that succeeds", answers = {} },
+		{ name = "a failed run-instances", answers = { ["run-instances"] = result(1, "", "InsufficientInstanceCapacity") } },
+	}) do
+		local calls = scripted(t, case.answers)
+		local ctx, teardown = recording_ctx()
+		local ok, err = pcall(ec2.instance, ctx, { target = TARGET, user_data = user_data })
+		local run = lines(calls, "run-instances")[1]
+		t:expect(run.raw, case.name):contains("--user-data file://")
+		t:expect(run.line, case.name .. ": the CLI reads the caller's user data"):contains(marker)
+		t:expect(run.user_data_mode, case.name .. ": the file is private"):equals("-rw-------")
+		t:expect(fs.exists(run.user_data_file), case.name .. ": the file is removed"):is_false()
+		for _, c in ipairs(calls) do
+			t:expect(c.raw:find(marker, 1, true), case.name .. ": user data in an argv"):is_nil()
+		end
+		if case.answers["run-instances"] then
+			t:expect(ok, case.name):is_false()
+			t:expect(tostring(err)):contains("--user-data <elided>")
+			t:expect(tostring(err):find(marker, 1, true), "user data in the error"):is_nil()
+			t:expect(tostring(err):find("file://", 1, true), "the file path in the error"):is_nil()
+		else
+			t:expect(ok, tostring(err)):is_true()
+		end
+		teardown()
+	end
 end)
