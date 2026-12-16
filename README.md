@@ -40,9 +40,13 @@ topology and every request through it.
 ## API
 
 - `ec2.instance(ctx, request)` launches one instance and returns once ssh answers. The request is
-  `{ target, type?, image?, disk?, user?, authorized_keys?, max_life?, ready?, ssh_cidr?, user_data? }`; anything
+  `{ target, type?, image?, disk?, user?, authorized_keys?, max_life?, ready?, gone?, ssh_cidr?, user_data? }`; anything
   else, a region or an account included, is refused. `ready = "running"` returns once the instance
-  is running, without ssh (its `run` and `copy` then raise). `ssh_cidr` admits ssh from that CIDR,
+  is running, without ssh (its `run` and `copy` then raise).
+- **`gone = "shutting-down"`** makes teardown stop once termination is under way, instead of
+  waiting about 45 s for `terminated`. It tries the security group once, since a shutting-down
+  instance still holds it. If that fails, the group is left to `ec2.sweep`, which removes it once it
+  expires. The default is `"terminated"`. `ssh_cidr` admits ssh from that CIDR,
   /16 or narrower, instead of the launching machine's address, which is otherwise looked up. The
   handle is `{ id, ip, private_ip, zone, url, run_tag, expires, run(argv, { timeout? }),
   copy(src, dst, { timeout? }) }`.

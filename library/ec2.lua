@@ -10,6 +10,8 @@
 ---@field instance_types? string[]    allowed instance type patterns (default { "t3.*" })
 ---@field env? table<string,string>   environment every AWS command runs with (e.g. aws_emulator's env)
 
+---@alias ec2.Gone "terminated"|"shutting-down"
+
 ---@class ec2.Request
 ---@field target ec2.Target           where to act; a request cannot name a region or account of its own
 ---@field type? string                instance type (default t3.micro), within target.instance_types
@@ -19,6 +21,7 @@
 ---@field authorized_keys? string[]   public keys let in besides the instance's own (through cloud-init)
 ---@field max_life? string            how long before it ends itself, like "90m" or "4h" (default "4h")
 ---@field ready? "ssh"|"running"      return once ssh answers (default) or once it is running, never connecting
+---@field gone? ec2.Gone              teardown waits for terminated (default), or stops once termination is under way
 ---@field ssh_cidr? string            admit ssh from this IPv4 CIDR (/16 or narrower) instead of the launching address
 ---@field user_data? string           cloud-init input, booted as a second part beside the package's own
 
