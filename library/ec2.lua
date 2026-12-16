@@ -21,7 +21,7 @@
 ---@field authorized_keys? string[]   public keys let in besides the instance's own (through cloud-init)
 ---@field max_life? string            how long before it ends itself, like "90m" or "4h" (default "4h")
 ---@field ready? "ssh"|"running"      return once ssh answers (default) or once it is running, never connecting
----@field gone? ec2.Gone            teardown waits for terminated (default), or stops once termination is under way
+---@field gone? ec2.Gone              teardown waits for terminated (default), or stops once termination is under way
 ---@field ssh_cidr? string            admit ssh from this IPv4 CIDR (/16 or narrower) instead of the launching address
 ---@field user_data? string           cloud-init input, booted as a second part beside the package's own
 
