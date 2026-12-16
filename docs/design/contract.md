@@ -121,6 +121,16 @@ instance. A failed security group or key pair deletion warns on stderr and does 
 that fails part-way, at `run-instances`, while waiting for it to run, or while waiting for ssh, is
 torn down as far as it got.
 
+<!-- claim: gone -->
+A request's `gone` sets how far down teardown waits.
+- `"terminated"`, the default, waits for the instance to reach terminated, then retries deleting
+  its security group for up to `timeouts.release`.
+- `"shutting-down"` stops once `terminate-instances` has answered, which AWS does with the instance
+  shutting down. It tries the security group once, since a shutting-down instance still holds it.
+  If that try fails, it warns and leaves the group to `sweep`.
+
+The key pair is deleted either way. Any other `gone` is refused before any command runs.
+
 <!-- claim: sweep -->
 `expired(target)` lists the caller's instances, security groups and key pairs: those tagged
 `Prova=ec2` with the caller's `Owner` and `OwnerUserId`, whose `ProvaExpires` has passed. For a role

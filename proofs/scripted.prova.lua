@@ -548,3 +548,35 @@ prova.test("user_data reaches AWS as a private file, never in argv or a failure,
 		teardown()
 	end
 end)
+
+prova.test("gone = shutting-down fires the termination and moves on; the default waits for terminated", { covers = C .. "gone" }, function(t)
+	local saved = ec2.timeouts.release
+	ec2.timeouts.release = "1s"
+	t:defer(function() ec2.timeouts.release = saved end)
+	local held = result(254, "", "An error occurred (DependencyViolation): resource sg-1 has a dependent object")
+	for _, case in ipairs({
+		{ gone = "shutting-down", waits = 0, sg_tries = function(n) return n == 1 end },
+		{ gone = nil, waits = 1, sg_tries = function(n) return n >= 1 end },
+	}) do
+		local name = case.gone or "the default"
+		local calls = scripted(t, { ["delete-security-group"] = held })
+		local ctx, teardown = recording_ctx()
+		local ok, err = pcall(ec2.instance, ctx, { target = TARGET, gone = case.gone })
+		t:expect(ok, name .. ": " .. tostring(err)):is_true()
+		local from = #calls
+		local torn = pcall(teardown)
+		t:expect(torn, name .. ": a group still held warns, it does not raise"):is_true()
+		local after = {}
+		for i = from + 1, #calls do after[#after + 1] = calls[i] end
+		t:expect(#lines(after, "terminate-instances"), name .. ": terminated"):equals(1)
+		t:expect(#lines(after, "wait instance-terminated"), name .. ": waits for terminated"):equals(case.waits)
+		local tries = #lines(after, "delete-security-group")
+		t:expect(case.sg_tries(tries), name .. ": security group tries, got " .. tries):is_true()
+		t:expect(#lines(after, "delete-key-pair"), name .. ": key pair deleted"):equals(1)
+	end
+	local calls = scripted(t)
+	local ok, err = pcall(ec2.instance, recording_ctx(), { target = TARGET, gone = "stopped" })
+	t:expect(ok):is_false()
+	t:expect(tostring(err)):contains('gone is "terminated" or "shutting-down"')
+	t:expect(#calls, "no command ran"):equals(0)
+end)

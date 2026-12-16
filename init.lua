@@ -25,7 +25,7 @@ local DEFAULT_TYPES = { "t3.*" }
 local DEFAULT_MAX_LIFE = "4h"
 local REQUEST_KEYS = {
 	target = true, type = true, image = true, disk = true, user = true,
-	authorized_keys = true, max_life = true, ready = true, ssh_cidr = true, user_data = true,
+	authorized_keys = true, max_life = true, ready = true, gone = true, ssh_cidr = true, user_data = true,
 }
 -- EC2 caps user data at 16 KB once base64-encoded, which is 12288 bytes before encoding.
 local USER_DATA_LIMIT = 12288
@@ -42,6 +42,8 @@ local PART_TYPES = {
 	{ "#!", "text/x-shellscript" },
 }
 local READY = { ssh = true, running = true }
+-- How far down teardown waits: terminate-instances itself answers shutting-down.
+local GONE = { terminated = true, ["shutting-down"] = true }
 local MIN_SSH_PREFIX = 16
 
 local function join(...)
@@ -352,6 +354,10 @@ function M.instance(ctx, opts)
 			.. table.concat(target.instance_types or DEFAULT_TYPES, ", ") .. ")", 0)
 	end
 	local life = minutes(opts.max_life or DEFAULT_MAX_LIFE)
+	local gone = opts.gone or "terminated"
+	if not GONE[gone] then
+		error("ec2.instance: gone is \"terminated\" or \"shutting-down\"; got " .. tostring(gone), 0)
+	end
 	local ready = opts.ready or "ssh"
 	if not READY[ready] then
 		error("ec2.instance: ready is \"ssh\" or \"running\"; got " .. tostring(ready), 0)
@@ -400,9 +406,15 @@ function M.instance(ctx, opts)
 		"--description", "ssh to " .. runid .. " from the machine that launched it",
 		"--tag-specifications", "ResourceType=security-group,Tags=" .. tags, "--query", "GroupId", "--output", "text" })
 	ctx:defer(function()
-		local released = pcall(prova.retry, function()
-			return call(target, { "ec2", "delete-security-group", "--group-id", sg }):ok()
-		end, { timeout = M.timeouts.release, every = "5s" })
+		local function release() return call(target, { "ec2", "delete-security-group", "--group-id", sg }):ok() end
+		-- An instance still shutting down holds its group, so with gone = "shutting-down" one try is
+		-- the whole budget and the sweep finishes the job.
+		local released
+		if gone == "shutting-down" then
+			released = release()
+		else
+			released = pcall(prova.retry, release, { timeout = M.timeouts.release, every = "5s" })
+		end
 		if not released then
 			warn("could not delete security group " .. sg .. "; `ec2.sweep` removes it once it expires")
 		end
@@ -453,9 +465,11 @@ function M.instance(ctx, opts)
 		if not stop:ok() then
 			error("ec2: terminating " .. id .. " failed" .. find .. ":\n" .. trim(stop.stderr), 0)
 		end
-		local gone = call(target, { "ec2", "wait", "instance-terminated", "--instance-ids", id }, M.timeouts.wait)
-		if not gone:ok() then
-			error("ec2: " .. id .. " did not reach terminated" .. find .. ":\n" .. trim(gone.stderr), 0)
+		if gone == "terminated" then
+			local waited = call(target, { "ec2", "wait", "instance-terminated", "--instance-ids", id }, M.timeouts.wait)
+			if not waited:ok() then
+				error("ec2: " .. id .. " did not reach terminated" .. find .. ":\n" .. trim(waited.stderr), 0)
+			end
 		end
 	end)
 
