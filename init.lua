@@ -17,7 +17,7 @@ local M = { capabilities = {}, topologies = {} }
 
 --- Time limits, overridable by a consumer: AWS calls, waits on an instance's state, ssh and scp,
 --- and how long teardown keeps retrying a security group that is still in use.
-M.timeouts = { aws = "120s", wait = "600s", ssh = "300s", release = "120s" }
+M.timeouts = { aws = "120s", wait = "600s", ssh = "300s", release = "120s", cloud_init = "10m" }
 
 -- AWS's public parameter for the current Ubuntu 24.04 image, in whatever region the target names.
 local IMAGE_PARAMETER = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
@@ -337,6 +337,37 @@ function M.user_data(authorized_keys, life, extra)
 	return out
 end
 
+-- run, copy and cloud_init over ssh, given ssh's options and the user@host to reach.
+local function bind(inst, ssh, at)
+	--- Run argv on the instance over ssh; returns stdout and raises on a non-zero exit.
+	function inst:run(argv, run_opts)
+		local quoted = {}
+		for i, a in ipairs(argv) do quoted[i] = "'" .. a:gsub("'", "'\\''") .. "'" end
+		return local_cmd(join({ "ssh" }, ssh, { "--", at, table.concat(quoted, " ") }),
+			(run_opts or {}).timeout or M.timeouts.ssh)
+	end
+
+	--- Copy a local file to a path on the instance.
+	function inst:copy(src, dst, run_opts)
+		local_cmd(join({ "scp", "-q" }, ssh, { "--", src, at .. ":" .. dst }), (run_opts or {}).timeout or M.timeouts.ssh)
+	end
+
+	--- Wait for cloud-init to finish and return its status, decoded: `status` ("done" when it
+	--- finished), `extended_status`, `errors`, …. cloud-init exits 2 when it finished with recoverable
+	--- problems, so its exit code is no verdict and the status is.
+	function inst:cloud_init(opts)
+		local out = self:run({ "sh", "-c", "cloud-init status --wait --format json || true" },
+			{ timeout = (opts or {}).timeout or M.timeouts.cloud_init })
+		local ok, status = pcall(json.decode, out)
+		if not ok or type(status) ~= "table" then
+			error("ec2: cloud-init status on " .. tostring(self.id) .. " answered no JSON: " .. (out:match("[^\n]*") or ""), 0)
+		end
+		return status
+	end
+
+	return inst
+end
+
 ---@param ctx prova.Context
 ---@param opts table
 function M.instance(ctx, opts)
@@ -506,22 +537,31 @@ function M.instance(ctx, opts)
 		ssh = table.concat(join({ "ssh" }, ssh, { at }), " "),
 	}
 
-	--- Run argv on the instance over ssh; returns stdout and raises on a non-zero exit.
-	function inst:run(argv, run_opts)
-		if ready ~= "ssh" then error("ec2: " .. id .. " was launched with ready = \"" .. ready .. "\"; it is not reached over ssh", 0) end
-		local quoted = {}
-		for i, a in ipairs(argv) do quoted[i] = "'" .. a:gsub("'", "'\\''") .. "'" end
-		return local_cmd(join({ "ssh" }, ssh, { "--", at, table.concat(quoted, " ") }),
-			(run_opts or {}).timeout or M.timeouts.ssh)
+	if ready == "ssh" then
+		bind(inst, ssh, at)
+	else
+		local function unreachable() error("ec2: " .. id .. " was launched with ready = \"" .. ready .. "\"; it is not reached over ssh", 0) end
+		inst.run, inst.copy, inst.cloud_init = unreachable, unreachable, unreachable
 	end
-
-	--- Copy a local file to a path on the instance.
-	function inst:copy(src, dst, run_opts)
-		if ready ~= "ssh" then error("ec2: " .. id .. " was launched with ready = \"" .. ready .. "\"; it is not reached over ssh", 0) end
-		local_cmd(join({ "scp", "-q" }, ssh, { "--", src, at .. ":" .. dst }), (run_opts or {}).timeout or M.timeouts.ssh)
-	end
-
 	return inst
+end
+
+--- An instance handle from what a held topology hands a run: its data (`id`, `ip`, `ssh`, …),
+--- with `run`, `copy` and `cloud_init` rebuilt from its `ssh` command. A live handle is returned
+--- as it is.
+function M.attach(value)
+	if type(value) ~= "table" then error("ec2.attach: an instance's value is a table", 0) end
+	if type(value.run) == "function" then return value end
+	if type(value.ssh) ~= "string" or not value.ssh:match("^ssh ") then
+		error("ec2.attach: this value carries no ssh command (an instance launched with ready = \"running\", or not an ec2 instance)", 0)
+	end
+	local words = {}
+	for w in value.ssh:gmatch("%S+") do words[#words + 1] = w end
+	local at = table.remove(words)
+	table.remove(words, 1)
+	local inst = {}
+	for k, v in pairs(value) do inst[k] = v end
+	return bind(inst, words, at)
 end
 
 M.topologies.instance = M.instance

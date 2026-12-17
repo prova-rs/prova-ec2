@@ -28,7 +28,7 @@ without them or without a live session.
 ## The namespace
 
 <!-- claim: namespace -->
-`require("ec2")` returns a table with `instance`, `preflight`, `expired`, `sweep` and `state`, the
+`require("ec2")` returns a table with `instance`, `preflight`, `expired`, `sweep`, `state` and `attach`, the
 `aws_session` capability, and the `instance` topology.
 
 ## Where it acts
@@ -106,6 +106,21 @@ instance is running instead, never connects to it, and its `run` and `copy` rais
 instance's own key. `ssh` and `scp` take `--` before the destination and the paths, so no part of a
 request is read as an option. An instance without a public address raises at once instead of
 waiting on ssh.
+
+<!-- claim: cloud-init -->
+`instance:cloud_init({ timeout? })` runs `cloud-init status --wait --format json` on the instance and
+returns its status, decoded (`status`, `extended_status`, `errors`, …). It waits up to
+`timeouts.cloud_init` (default 10 minutes), or the given timeout. cloud-init exits 2 when it
+finished with recoverable problems, so the exit code is ignored and `status == "done"` is the
+verdict. An answer that isn't JSON raises, carrying its first line. An instance launched with
+`ready = "running"` raises, as `run` does.
+
+<!-- claim: attach -->
+`attach(value)` turns what a held topology hands a run, the instance's data as `prova start`
+projects it, back into a handle. `run`, `copy` and `cloud_init` are rebuilt from its `ssh`
+command, so they run exactly the commands the live handle runs. A live handle comes back as it is.
+A value without an `ssh` command (an instance launched with `ready = "running"`, or something
+else) raises.
 
 <!-- claim: bounded -->
 Every command has a time limit. AWS calls default to 120 seconds, waits for an instance's state to

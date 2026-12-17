@@ -94,7 +94,7 @@ local function launch(t, request, answers)
 end
 
 prova.test("the namespace carries the functions, the capability and the topology", { covers = C .. "namespace" }, function(t)
-	for _, name in ipairs({ "instance", "preflight", "sweep", "expired", "state" }) do
+	for _, name in ipairs({ "instance", "preflight", "sweep", "expired", "state", "attach" }) do
 		t:expect(type(ec2[name]), name):equals("function")
 	end
 	t:expect(type(ec2.capabilities.aws_session)):equals("function")
@@ -579,4 +579,51 @@ prova.test("gone = shutting-down fires the termination and moves on; the default
 	t:expect(ok):is_false()
 	t:expect(tostring(err)):contains('gone is "terminated" or "shutting-down"')
 	t:expect(#calls, "no command ran"):equals(0)
+end)
+
+prova.test("attach rebuilds run, copy and cloud_init from the data a held topology hands a run", { covers = C .. "attach" }, function(t)
+	local inst, calls = launch(t)
+	local data = {}
+	for k, v in pairs(inst) do
+		if type(v) ~= "function" then data[k] = v end
+	end
+	data = json.decode(json.encode(data))
+	local held = ec2.attach(data)
+	t:expect(held.id):equals(inst.id)
+	inst:run({ "echo", "it's" })
+	local live_run = calls[#calls].line
+	held:run({ "echo", "it's" })
+	t:expect(calls[#calls].line, "the same ssh command as the live handle"):equals(live_run)
+	inst:copy("/etc/hosts", "/tmp/h")
+	local live_copy = calls[#calls].line
+	held:copy("/etc/hosts", "/tmp/h")
+	t:expect(calls[#calls].line, "the same scp command"):equals(live_copy)
+	t:expect(ec2.attach(inst), "a live handle comes back as it is"):equals(inst)
+	local ok, err = pcall(ec2.attach, { id = "i-1" })
+	t:expect(ok):is_false()
+	t:expect(tostring(err)):contains("carries no ssh command")
+	t:expect((pcall(ec2.attach, "i-1"))):is_false()
+end)
+
+prova.test("cloud_init waits on cloud-init and judges by its status, not its exit code", { covers = C .. "cloud-init" }, function(t)
+	local degraded = json.encode({ status = "done", extended_status = "degraded done", errors = {} })
+	local inst, calls = launch(t, nil, { ["cloud-init status"] = result(0, degraded) })
+	local status = inst:cloud_init()
+	t:expect(status.status):equals("done")
+	t:expect(status.extended_status):equals("degraded done")
+	local call = calls[#calls]
+	t:expect(call.line):contains("cloud-init status --wait --format json || true")
+	t:expect(call.opts.timeout, "the default bound"):equals("10m")
+	inst:cloud_init({ timeout = "2m" })
+	t:expect(calls[#calls].opts.timeout):equals("2m")
+
+	local garbled = launch(t, nil, { ["cloud-init status"] = result(0, "cloud-init: command not found\n") })
+	local ok, err = pcall(garbled.cloud_init, garbled)
+	t:expect(ok):is_false()
+	t:expect(tostring(err)):contains("answered no JSON: cloud-init: command not found")
+
+	local api_only = launch(t, { ready = "running" })
+	local ok2, err2 = pcall(api_only.cloud_init, api_only)
+	t:expect(ok2):is_false()
+	t:expect(tostring(err2)):contains("is not reached over ssh")
 end)
