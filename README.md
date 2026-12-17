@@ -43,6 +43,12 @@ topology and every request through it.
   `{ target, type?, image?, disk?, user?, authorized_keys?, max_life?, ready?, gone?, ssh_cidr?, user_data? }`; anything
   else, a region or an account included, is refused. `ready = "running"` returns once the instance
   is running, without ssh (its `run` and `copy` then raise).
+- **`instance:cloud_init{ timeout? }`** waits for cloud-init to finish and returns its status,
+  decoded. Judge it by `status == "done"`, not by an exit code: cloud-init exits 2 when it finished
+  with recoverable problems.
+- **`ec2.attach(value)`** turns a held instance back into a handle. A topology held by
+  `prova start` reaches a run as data only, so `run`, `copy` and `cloud_init` are gone. `attach`
+  rebuilds them from the value's `ssh` command, as the same commands the live handle runs.
 - **`gone = "shutting-down"`** makes teardown stop once termination is under way, instead of
   waiting about 45 s for `terminated`. It tries the security group once, since a shutting-down
   instance still holds it. If that fails, the group is left to `ec2.sweep`, which removes it once it

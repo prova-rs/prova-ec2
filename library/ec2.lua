@@ -53,6 +53,12 @@ function Instance:run(argv, opts) end
 ---@param opts? ec2.RunOpts
 function Instance:copy(src, dst, opts) end
 
+--- Wait for cloud-init to finish and return its status, decoded. Judge it by `status == "done"`:
+--- cloud-init exits 2 when it finished with recoverable problems.
+---@param opts? { timeout?: string }   default ec2.timeouts.cloud_init ("10m")
+---@return { status: string, extended_status?: string, errors?: string[] }
+function Instance:cloud_init(opts) end
+
 local ec2 = { capabilities = {}, topologies = {} }
 
 --- Time limits: AWS calls, waits on an instance's state, ssh and scp, and how long teardown keeps
@@ -103,6 +109,12 @@ function ec2.sweep(target, opts) end
 ---@param target ec2.Target
 ---@return string|nil
 function ec2.state(id, target) end
+
+--- A handle from what a held topology hands a run (the instance's data): `run`, `copy` and
+--- `cloud_init` rebuilt from its `ssh` command. A live handle is returned as it is.
+---@param value table
+---@return ec2.Instance
+function ec2.attach(value) end
 
 --- Whether the session can act in target.
 ---@param target ec2.Target
